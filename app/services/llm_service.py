@@ -1,15 +1,76 @@
+import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+import litellm
+import structlog
+from litellm import Router
 
 from app.config import settings
 from app.context.examples import ESTIMATION_EXAMPLES
+from app.services.cache_service import CacheEntry, MultiLevelCache
+
+log = structlog.get_logger()
 
 _OPENAI_MODEL = "gpt-4o-mini"
-_ANTHROPIC_MODEL = "claude-haiku-4-5-20251001"
+_ANTHROPIC_MODEL = "anthropic/claude-haiku-4-5-20251001"
 
-# Cost per 1 000 tokens in USD (input, output)
-_OPENAI_COSTS = {"input": 0.000150, "output": 0.000600}
-_ANTHROPIC_COSTS = {"input": 0.000080, "output": 0.000250}
+litellm.drop_params = True  # silently drop params unsupported by a provider
+
+
+def _build_router() -> Router:
+    if settings.llm_provider == "anthropic":
+        primary = {
+            "model": settings.llm_model or _ANTHROPIC_MODEL,
+            "api_key": settings.anthropic_api_key,
+        }
+        fallback = {"model": _OPENAI_MODEL, "api_key": settings.openai_api_key}
+    else:
+        primary = {
+            "model": settings.llm_model or _OPENAI_MODEL,
+            "api_key": settings.openai_api_key,
+        }
+        fallback = {"model": _ANTHROPIC_MODEL, "api_key": settings.anthropic_api_key}
+
+    return Router(
+        model_list=[
+            {"model_name": "estimator", "litellm_params": primary},
+            {"model_name": "estimator-fallback", "litellm_params": fallback},
+        ],
+        fallbacks=[{"estimator": ["estimator-fallback"]}],
+        num_retries=2,
+    )
+
+
+def _build_cache() -> MultiLevelCache | None:
+    if not settings.cache_enabled:
+        return None
+    return MultiLevelCache(
+        redis_url=settings.redis_url,
+        ttl=settings.cache_ttl,
+        threshold=settings.semantic_threshold,
+        openai_api_key=settings.openai_api_key,
+    )
+
+
+_router = _build_router()
+_cache: MultiLevelCache | None = _build_cache()
+
+_PRIMARY_MODEL = settings.llm_model or (
+    _ANTHROPIC_MODEL if settings.llm_provider == "anthropic" else _OPENAI_MODEL
+)
+
+
+@dataclass
+class StreamResult:
+    model: str = ""
+    provider: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    latency_ms: float = 0.0
+    cache_hit: bool = False
+    cache_level: str = ""
 
 
 @dataclass
@@ -21,6 +82,8 @@ class LLMResult:
     output_tokens: int
     estimated_cost_usd: float
     latency_ms: float
+    cache_hit: bool = field(default=False)
+    cache_level: str = field(default="")
 
 
 def _format_examples() -> str:
@@ -58,11 +121,6 @@ Respond in clear English using markdown formatting.\
 
 
 def _build_messages(transcription: str) -> list[dict]:
-    """
-    [system]    → role definition + CAG context (past estimation examples)
-    [user]      → meeting transcript to estimate
-    [assistant] → model response (the estimation)
-    """
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
@@ -75,79 +133,207 @@ def _build_messages(transcription: str) -> list[dict]:
     ]
 
 
+def _provider_from_model(model: str) -> str:
+    return "anthropic" if "claude" in model.lower() else "openai"
+
+
+def _safe_cost(response) -> float:
+    try:
+        return round(litellm.completion_cost(completion_response=response), 6)
+    except Exception:
+        return 0.0
+
+
 async def estimate(transcription: str) -> LLMResult:
+    # L1 → L2 cache lookup
+    if _cache:
+        start = time.perf_counter()
+        entry, level = await asyncio.to_thread(
+            _cache.get, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT
+        )
+        if entry:
+            latency_ms = round((time.perf_counter() - start) * 1000, 2)
+            log.info(
+                "llm_call_resolved",
+                cache_hit=True,
+                cache_level=level,
+                model=entry.model,
+                latency_ms=latency_ms,
+            )
+            return LLMResult(
+                estimation=entry.content,
+                model=entry.model,
+                provider=entry.provider,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=0.0,
+                latency_ms=latency_ms,
+                cache_hit=True,
+                cache_level=level,
+            )
+
     messages = _build_messages(transcription)
-
-    if settings.llm_provider == "anthropic":
-        return await _call_anthropic(messages)
-    return await _call_openai(messages)
-
-
-async def _call_openai(messages: list[dict]) -> LLMResult:
-    from openai import AsyncOpenAI
-
-    model = settings.llm_model or _OPENAI_MODEL
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
-
+    log.info("llm_call_started", model=_PRIMARY_MODEL)
     start = time.perf_counter()
-    response = await client.chat.completions.create(
+    try:
+        response = await _router.acompletion(
+            model="estimator",
+            messages=messages,
+            temperature=0.2,
+            max_tokens=settings.llm_max_tokens,
+        )
+    except Exception as e:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        log.error(
+            "llm_call_failed",
+            error_type=type(e).__name__,
+            error_msg=str(e),
+            latency_ms=latency_ms,
+        )
+        raise
+
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    model = response.model or "unknown"
+    provider = _provider_from_model(model)
+    cost = _safe_cost(response)
+
+    if provider != _provider_from_model(_PRIMARY_MODEL):
+        log.warning(
+            "llm_fallback_used",
+            primary_model=_PRIMARY_MODEL,
+            fallback_model=model,
+            fallback_provider=provider,
+        )
+
+    log.info(
+        "llm_call_completed",
         model=model,
-        messages=messages,
-        temperature=0.2,
-        max_tokens=settings.llm_max_tokens,
-    )
-    latency_ms = (time.perf_counter() - start) * 1000
-
-    input_tokens = response.usage.prompt_tokens
-    output_tokens = response.usage.completion_tokens
-    cost = (
-        input_tokens / 1000 * _OPENAI_COSTS["input"]
-        + output_tokens / 1000 * _OPENAI_COSTS["output"]
+        provider=provider,
+        tokens_in=response.usage.prompt_tokens,
+        tokens_out=response.usage.completion_tokens,
+        cost_usd=cost,
+        latency_ms=latency_ms,
+        cache_hit=False,
     )
 
-    return LLMResult(
+    result = LLMResult(
         estimation=response.choices[0].message.content,
         model=model,
-        provider="openai",
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        estimated_cost_usd=round(cost, 6),
-        latency_ms=round(latency_ms, 2),
+        provider=provider,
+        input_tokens=response.usage.prompt_tokens,
+        output_tokens=response.usage.completion_tokens,
+        estimated_cost_usd=cost,
+        latency_ms=latency_ms,
     )
 
+    if _cache:
+        entry = CacheEntry(
+            content=result.estimation,
+            model=result.model,
+            provider=result.provider,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            estimated_cost_usd=result.estimated_cost_usd,
+        )
+        await asyncio.to_thread(_cache.set, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT, entry)
 
-async def _call_anthropic(messages: list[dict]) -> LLMResult:
-    from anthropic import AsyncAnthropic
+    return result
 
-    model = settings.llm_model or _ANTHROPIC_MODEL
-    system_prompt = messages[0]["content"]
-    user_messages = messages[1:]
 
-    client = AsyncAnthropic(api_key=settings.anthropic_api_key)
+def stream_estimate(transcription: str, result: StreamResult):
+    """Synchronous generator — yields text chunks, populates *result* when done."""
+    # L1 → L2 cache lookup
+    if _cache:
+        start = time.perf_counter()
+        entry, level = _cache.get(transcription, _PRIMARY_MODEL, SYSTEM_PROMPT)
+        if entry:
+            latency_ms = round((time.perf_counter() - start) * 1000, 2)
+            log.info(
+                "llm_stream_resolved",
+                cache_hit=True,
+                cache_level=level,
+                model=entry.model,
+                latency_ms=latency_ms,
+            )
+            result.model = entry.model
+            result.provider = entry.provider
+            result.input_tokens = 0
+            result.output_tokens = 0
+            result.estimated_cost_usd = 0.0
+            result.latency_ms = latency_ms
+            result.cache_hit = True
+            result.cache_level = level
+            yield entry.content
+            return
 
+    messages = _build_messages(transcription)
+    chunks = []
+    full_text = ""
+
+    log.info("llm_stream_started", model=_PRIMARY_MODEL)
     start = time.perf_counter()
-    response = await client.messages.create(
-        model=model,
-        system=system_prompt,
-        messages=user_messages,
-        temperature=0.2,
-        max_tokens=settings.llm_max_tokens,
-    )
-    latency_ms = (time.perf_counter() - start) * 1000
+    try:
+        stream = _router.completion(
+            model="estimator",
+            messages=messages,
+            temperature=0.2,
+            max_tokens=settings.llm_max_tokens,
+            stream=True,
+        )
+        for chunk in stream:
+            chunks.append(chunk)
+            if chunk.choices and chunk.choices[0].delta.content:
+                delta = chunk.choices[0].delta.content
+                full_text += delta
+                yield delta
+    except Exception as e:
+        log.error(
+            "llm_stream_failed",
+            error_type=type(e).__name__,
+            error_msg=str(e),
+            latency_ms=round((time.perf_counter() - start) * 1000, 2),
+        )
+        raise
 
-    input_tokens = response.usage.input_tokens
-    output_tokens = response.usage.output_tokens
-    cost = (
-        input_tokens / 1000 * _ANTHROPIC_COSTS["input"]
-        + output_tokens / 1000 * _ANTHROPIC_COSTS["output"]
+    result.latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    full = litellm.stream_chunk_builder(chunks, messages=messages)
+    result.model = full.model or "unknown"
+    result.provider = _provider_from_model(result.model)
+    result.input_tokens = full.usage.prompt_tokens if full.usage else 0
+    result.output_tokens = full.usage.completion_tokens if full.usage else 0
+    result.estimated_cost_usd = _safe_cost(full)
+
+    if result.provider != _provider_from_model(_PRIMARY_MODEL):
+        log.warning(
+            "llm_fallback_used",
+            primary_model=_PRIMARY_MODEL,
+            fallback_model=result.model,
+            fallback_provider=result.provider,
+        )
+
+    log.info(
+        "llm_stream_completed",
+        model=result.model,
+        provider=result.provider,
+        tokens_in=result.input_tokens,
+        tokens_out=result.output_tokens,
+        cost_usd=result.estimated_cost_usd,
+        latency_ms=result.latency_ms,
+        cache_hit=False,
     )
 
-    return LLMResult(
-        estimation=response.content[0].text,
-        model=model,
-        provider="anthropic",
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        estimated_cost_usd=round(cost, 6),
-        latency_ms=round(latency_ms, 2),
-    )
+    if _cache:
+        _cache.set(
+            transcription,
+            _PRIMARY_MODEL,
+            SYSTEM_PROMPT,
+            CacheEntry(
+                content=full_text,
+                model=result.model,
+                provider=result.provider,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                estimated_cost_usd=result.estimated_cost_usd,
+            ),
+        )

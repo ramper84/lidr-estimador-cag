@@ -1,7 +1,10 @@
 from fastapi import FastAPI
 
 from app.config import settings
+from app.logging_config import configure_logging
 from app.routers.estimations import router as estimations_router
+
+configure_logging()
 
 app = FastAPI(
     title="Estimador CAG",

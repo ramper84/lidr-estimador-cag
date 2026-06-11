@@ -22,15 +22,18 @@ estimador-cag/
 │   ├── __init__.py
 │   ├── main.py
 │   ├── config.py
+│   ├── logging_config.py
 │   ├── routers/
 │   │   ├── __init__.py
 │   │   └── estimations.py
 │   ├── services/
 │   │   ├── __init__.py
-│   │   └── llm_service.py
+│   │   ├── llm_service.py
+│   │   └── cache_service.py
 │   └── context/
 │       ├── __init__.py
 │       └── examples.py
+├── streamlit_app.py
 ├── .env
 ├── .env.example
 ├── .gitignore
@@ -38,7 +41,7 @@ estimador-cag/
 └── README.md
 ```
 
-**Note on structure:** responsibilities are separated from the start. `routers/` manages HTTP endpoints, `services/` contains business logic (LLM calls), and `context/` stores the static data injected into the prompt. This is a deliberate architectural decision — not necessary to make it work, but necessary to make it scale.
+**Note on structure:** responsibilities are separated from the start. `routers/` manages HTTP endpoints, `services/` contains business logic (LLM calls and caching), and `context/` stores the static data injected into the prompt. This is a deliberate architectural decision — not necessary to make it work, but necessary to make it scale.
 
 ---
 
@@ -49,6 +52,11 @@ estimador-cag/
 - `pydantic-settings`
 - `openai` / `anthropic`
 - `python-dotenv`
+- `litellm` — provider abstraction and automatic fallback routing
+- `streamlit` — chat UI
+- `redis` — L1 exact match cache backend
+- `numpy` — cosine similarity for L2 semantic cache
+- `structlog` — structured logging (console in dev, JSON in prod)
 
 ---
 
@@ -58,6 +66,7 @@ estimador-cag/
 - `uv` installed as package manager
 - Active account on OpenAI Platform and/or Anthropic Console with available credits (configured in Session 01)
 - API key available as an environment variable
+- Redis (optional — required only for L1 exact match cache)
 
 ---
 
@@ -74,6 +83,37 @@ Full project scaffold built and verified end-to-end.
 - Added `llm_max_tokens` to `config.py` (default 4000), configurable via `LLM_MAX_TOKENS` in `.env`
 - Wrote full `README.md` — architecture diagram, layer responsibilities, LLM integration, prompt design, uv guide, setup instructions, and verification steps
 
+### Session 3 — June 9, 2026 ✓
+Streamlit chat UI, LiteLLM Router, multi-level caching, and structured logging.
+
+- **Streamlit chat** (`streamlit_app.py`) — `st.chat_message` / `st.chat_input` UI; conversation history in `st.session_state`; reuses `llm_service` directly (no HTTP call)
+- **Streaming** — replaced `asyncio.run(estimate())` with a sync generator `stream_estimate()` that yields tokens via `st.write_stream()`; `StreamResult` populated after stream ends using `litellm.stream_chunk_builder()`
+- **LiteLLM Router** — replaced direct `openai`/`anthropic` clients with a `Router` that has a primary model and an automatic fallback; `LLM_PROVIDER` in `.env` controls which provider is primary; fallback is the other one; `llm_fallback_used` warning logged when it fires
+- **Multi-level cache** (`services/cache_service.py`):
+  - L1 exact match — SHA-256 of `{transcription + model + system_prompt}` stored in Redis with TTL; changing CAG examples invalidates cache implicitly
+  - L2 semantic — in-memory cosine similarity over `text-embedding-3-small` embeddings; threshold `0.95`; semantic hits promoted to L1
+  - L1 requires Redis; without it, operations fail silently (warning logged) and the app falls through to L2 then LLM
+- **Structured logging** (`logging_config.py`) — `structlog` with `ConsoleRenderer` in dev and `JSONRenderer` in prod; logs `llm_call_started`, `llm_call_completed`, `llm_fallback_used`, `llm_call_failed`, `redis_get_failed`, and others; each FastAPI request binds a `request_id`
+- Response now includes `cache_hit` (bool) and `cache_level` (`"exact"`, `"semantic"`, or `""`)
+
+---
+
+## Questions for Live Session — June 16, 2026
+
+1. **Multi-turn estimation** — right now each transcript is independent (LLM sees only one call). If the user wants to ask follow-up questions ("can you reduce the estimate if we remove the mobile app?"), how should `_build_messages()` be adapted to pass the full conversation history? What are the token-cost implications?
+
+2. **Measuring cache value** — how do we track tokens and cost saved by cache hits? `input_tokens=0` on cache hits means we lose the "would have spent X" signal. Should we log `tokens_saved` and `cost_saved_usd` using the values from the original cached entry?
+
+3. **Detecting stale cache responses** — if the CAG examples in `context/examples.py` change (new estimation added), L1 is invalidated automatically (system_prompt is part of the key). But L2 (semantic, in-memory) is not — old embeddings point to responses generated with the previous context. How should we handle this?
+
+4. **`st.cache_resource` for the LiteLLM Router** — should the `_router` and `_cache` singletons use `st.cache_resource` when running in Streamlit, or is module-level instantiation sufficient?
+
+5. **Error handling in the UI** — what is the recommended pattern for surfacing LLM errors (rate limits, auth failures, timeouts) cleanly in the Streamlit chat without crashing the session?
+
+6. **Prompt caching (provider-native)** — Anthropic and OpenAI both offer server-side prefix caching that reduces input token cost for repeated system prompts. Our `SYSTEM_PROMPT` is large and identical across calls — is it worth enabling? How does it interact with our application-level cache?
+
+7. **Roadmap to RAG** — at what point (number of examples, context size) does the CAG approach break down and a retrieval step becomes necessary? What would the first migration look like in this project?
+
 ---
 
 ## What Claude Should Do
@@ -84,3 +124,4 @@ Full project scaffold built and verified end-to-end.
 ## What Claude Should NOT Do
 - Modify the project structure
 - Change the tech stack
+- Modify CLAUDE.md without asking for confirmation first
