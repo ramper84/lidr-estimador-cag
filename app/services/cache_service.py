@@ -26,26 +26,54 @@ class ExactMatchCache:
         self._r = redis.from_url(redis_url, decode_responses=True)
         self._ttl = ttl
 
-    def _key(self, transcription: str, model: str, system_prompt: str) -> str:
+    def _key(
+        self,
+        transcription: str,
+        model: str,
+        system_prompt: str,
+        max_tokens: int,
+        thinking_budget: int | None,
+    ) -> str:
         raw = json.dumps(
-            {"transcription": transcription, "model": model, "system_prompt": system_prompt},
+            {
+                "transcription": transcription,
+                "model": model,
+                "system_prompt": system_prompt,
+                "max_tokens": max_tokens,
+                "thinking_budget": thinking_budget,
+            },
             sort_keys=True,
         )
         return f"estimator:{hashlib.sha256(raw.encode()).hexdigest()}"
 
-    def get(self, transcription: str, model: str, system_prompt: str) -> CacheEntry | None:
+    def get(
+        self,
+        transcription: str,
+        model: str,
+        system_prompt: str,
+        max_tokens: int,
+        thinking_budget: int | None,
+    ) -> CacheEntry | None:
         try:
-            data = self._r.get(self._key(transcription, model, system_prompt))
+            data = self._r.get(self._key(transcription, model, system_prompt, max_tokens, thinking_budget))
             if data:
                 return CacheEntry(**json.loads(data))
         except Exception as e:
             log.warning("redis_get_failed", error=str(e))
         return None
 
-    def set(self, transcription: str, model: str, system_prompt: str, entry: CacheEntry) -> None:
+    def set(
+        self,
+        transcription: str,
+        model: str,
+        system_prompt: str,
+        max_tokens: int,
+        thinking_budget: int | None,
+        entry: CacheEntry,
+    ) -> None:
         try:
             self._r.setex(
-                self._key(transcription, model, system_prompt),
+                self._key(transcription, model, system_prompt, max_tokens, thinking_budget),
                 self._ttl,
                 json.dumps(entry.__dict__),
             )
@@ -112,23 +140,34 @@ class MultiLevelCache:
         self._l2 = SemanticCache(threshold, openai_api_key)
 
     def get(
-        self, transcription: str, model: str, system_prompt: str
+        self,
+        transcription: str,
+        model: str,
+        system_prompt: str,
+        max_tokens: int,
+        thinking_budget: int | None,
     ) -> tuple[CacheEntry | None, str]:
         """Return ``(entry, level)`` where level is ``'exact'``, ``'semantic'``, or ``''``."""
-        entry = self._l1.get(transcription, model, system_prompt)
+        entry = self._l1.get(transcription, model, system_prompt, max_tokens, thinking_budget)
         if entry:
             return entry, "exact"
 
         entry = self._l2.lookup(transcription)
         if entry:
-            self._l1.set(transcription, model, system_prompt, entry)  # promote
+            self._l1.set(transcription, model, system_prompt, max_tokens, thinking_budget, entry)
             return entry, "semantic"
 
         return None, ""
 
     def set(
-        self, transcription: str, model: str, system_prompt: str, entry: CacheEntry
+        self,
+        transcription: str,
+        model: str,
+        system_prompt: str,
+        max_tokens: int,
+        thinking_budget: int | None,
+        entry: CacheEntry,
     ) -> None:
         """Store in both L1 and L2."""
-        self._l1.set(transcription, model, system_prompt, entry)
+        self._l1.set(transcription, model, system_prompt, max_tokens, thinking_budget, entry)
         self._l2.store(transcription, entry)

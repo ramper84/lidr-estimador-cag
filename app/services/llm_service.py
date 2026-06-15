@@ -12,33 +12,35 @@ from app.services.cache_service import CacheEntry, MultiLevelCache
 
 log = structlog.get_logger()
 
-_OPENAI_MODEL = "gpt-4o-mini"
-_ANTHROPIC_MODEL = "anthropic/claude-haiku-4-5-20251001"
-
 litellm.drop_params = True  # silently drop params unsupported by a provider
 
 
-def _build_router() -> Router:
-    if settings.llm_provider == "anthropic":
-        primary = {
-            "model": settings.llm_model or _ANTHROPIC_MODEL,
-            "api_key": settings.anthropic_api_key,
-        }
-        fallback = {"model": _OPENAI_MODEL, "api_key": settings.openai_api_key}
-    else:
-        primary = {
-            "model": settings.llm_model or _OPENAI_MODEL,
-            "api_key": settings.openai_api_key,
-        }
-        fallback = {"model": _ANTHROPIC_MODEL, "api_key": settings.anthropic_api_key}
+def _api_key_for(model: str) -> str:
+    return settings.anthropic_api_key if "claude" in model.lower() else settings.openai_api_key
 
+
+def _build_router() -> Router:
     return Router(
         model_list=[
-            {"model_name": "estimator", "litellm_params": primary},
-            {"model_name": "estimator-fallback", "litellm_params": fallback},
+            {
+                "model_name": "estimator",
+                "litellm_params": {
+                    "model": settings.llm_model,
+                    "api_key": _api_key_for(settings.llm_model),
+                    "timeout": settings.llm_timeout,
+                },
+            },
+            {
+                "model_name": "estimator-fallback",
+                "litellm_params": {
+                    "model": settings.llm_fallback_model,
+                    "api_key": _api_key_for(settings.llm_fallback_model),
+                    "timeout": settings.llm_timeout,
+                },
+            },
         ],
         fallbacks=[{"estimator": ["estimator-fallback"]}],
-        num_retries=2,
+        num_retries=settings.llm_num_retries,
     )
 
 
@@ -56,9 +58,7 @@ def _build_cache() -> MultiLevelCache | None:
 _router = _build_router()
 _cache: MultiLevelCache | None = _build_cache()
 
-_PRIMARY_MODEL = settings.llm_model or (
-    _ANTHROPIC_MODEL if settings.llm_provider == "anthropic" else _OPENAI_MODEL
-)
+_PRIMARY_MODEL = settings.llm_model
 
 
 @dataclass
@@ -149,7 +149,8 @@ async def estimate(transcription: str) -> LLMResult:
     if _cache:
         start = time.perf_counter()
         entry, level = await asyncio.to_thread(
-            _cache.get, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT
+            _cache.get, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT,
+            settings.llm_max_tokens, settings.llm_thinking_budget,
         )
         if entry:
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
@@ -235,7 +236,10 @@ async def estimate(transcription: str) -> LLMResult:
             output_tokens=result.output_tokens,
             estimated_cost_usd=result.estimated_cost_usd,
         )
-        await asyncio.to_thread(_cache.set, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT, entry)
+        await asyncio.to_thread(
+            _cache.set, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT,
+            settings.llm_max_tokens, settings.llm_thinking_budget, entry,
+        )
 
     return result
 
@@ -245,7 +249,10 @@ def stream_estimate(transcription: str, result: StreamResult):
     # L1 → L2 cache lookup
     if _cache:
         start = time.perf_counter()
-        entry, level = _cache.get(transcription, _PRIMARY_MODEL, SYSTEM_PROMPT)
+        entry, level = _cache.get(
+            transcription, _PRIMARY_MODEL, SYSTEM_PROMPT,
+            settings.llm_max_tokens, settings.llm_thinking_budget,
+        )
         if entry:
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
             log.info(
@@ -328,6 +335,8 @@ def stream_estimate(transcription: str, result: StreamResult):
             transcription,
             _PRIMARY_MODEL,
             SYSTEM_PROMPT,
+            settings.llm_max_tokens,
+            settings.llm_thinking_budget,
             CacheEntry(
                 content=full_text,
                 model=result.model,

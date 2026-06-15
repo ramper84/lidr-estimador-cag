@@ -96,25 +96,41 @@ Streamlit chat UI, LiteLLM Router, multi-level caching, and structured logging.
 - **Structured logging** (`logging_config.py`) — `structlog` with `ConsoleRenderer` in dev and `JSONRenderer` in prod; logs `llm_call_started`, `llm_call_completed`, `llm_fallback_used`, `llm_call_failed`, `redis_get_failed`, and others; each FastAPI request binds a `request_id`
 - Response now includes `cache_hit` (bool) and `cache_level` (`"exact"`, `"semantic"`, or `""`)
 
+**Implemented between sessions (June 14, 2026):**
+
+- **Sidebar panel** (`streamlit_app.py`) — `st.sidebar` with three sections: system prompt (read-only `text_area` in collapsed expander), CAG examples (collapsed expander iterating `ESTIMATION_EXAMPLES`), last-call metrics (`st.metric` for model, tokens, latency; `st.success` on cache hit); metrics persisted in `st.session_state.last_meta`
+- **Config hardening** (`config.py`):
+  - `LLM_FALLBACK_MODEL` — explicit fallback model; removed hardcoded constants from `llm_service.py`; provider inferred from model name via `_api_key_for()`
+  - `@model_validator` — raises at startup if both API keys are empty; fail-fast instead of failing on first LLM call
+  - `LLM_THINKING_BUDGET` (int | None, default None) — included in cache key for future extended-thinking support
+  - `LLM_NUM_RETRIES` (default 2) — retries on primary before fallback; passed to `Router(num_retries=...)`
+  - `LLM_TIMEOUT` (default 30 s) — per-attempt timeout in `litellm_params` for both models
+  - `API_BASE_URL` (default `http://localhost:8000`) — base URL Streamlit uses for the SSE endpoint
+- **Cache key extended** — `max_tokens` and `thinking_budget` added to the SHA-256 payload
+- **SSE streaming endpoint** (`routers/estimations.py`) — `POST /api/v1/estimate/stream` returns `EventSourceResponse`; bridges sync `stream_estimate` to async via queue + `call_soon_threadsafe`; yields text chunks as default events, final `event: meta` with JSON metadata, `event: error` on failure
+- **Streamlit decoupled from llm_service** — replaced direct `stream_estimate` call with `httpx.stream` against the SSE endpoint; SSE parsed correctly (accumulates `data:` lines per event, joins with `\n` preserving newlines); renders via `st.empty()` + `placeholder.markdown(text + "▌")` for live markdown formatting
+- **Test fixtures** (`tests/fixtures/transcriptions.py`) — three realistic multi-speaker transcripts: HR SaaS (620 w), logistics tracking (695 w), e-learning platform (794 w); exported as `ALL_TRANSCRIPTS` dict
+
 ---
 
 ## Questions for Live Session — June 16, 2026
 
-1. **Multi-turn estimation** — right now each transcript is independent (LLM sees only one call). If the user wants to ask follow-up questions ("can you reduce the estimate if we remove the mobile app?"), how should `_build_messages()` be adapted to pass the full conversation history? What are the token-cost implications?
+1. **Multi-turn estimation** — each transcript is currently independent (LLM sees only one call). If the user asks follow-up questions ("can you reduce the estimate if we remove the mobile app?"), how should `_build_messages()` be adapted to pass the full conversation history? What are the token-cost implications?
 
-2. **Measuring cache value** — how do we track tokens and cost saved by cache hits? `input_tokens=0` on cache hits means we lose the "would have spent X" signal. Should we log `tokens_saved` and `cost_saved_usd` using the values from the original cached entry?
+2. **Measuring cache value** — `input_tokens=0` on cache hits means we lose the "would have spent X" signal. Should we log `tokens_saved` and `cost_saved_usd` from the original `CacheEntry` values?
 
-3. **Detecting stale cache responses** — if the CAG examples in `context/examples.py` change (new estimation added), L1 is invalidated automatically (system_prompt is part of the key). But L2 (semantic, in-memory) is not — old embeddings point to responses generated with the previous context. How should we handle this?
+3. **Stale L2 cache** — we added `max_tokens` and `thinking_budget` to the L1 (exact match) key, but `SemanticCache.lookup()` only uses the transcription embedding. A semantic hit could return a response generated under different generation params. Should `CacheEntry` store those params and validate them on L2 lookup?
 
-4. **`st.cache_resource` for the LiteLLM Router** — should the `_router` and `_cache` singletons use `st.cache_resource` when running in Streamlit, or is module-level instantiation sufficient?
+4. **SSE thread pool exhaustion** — `_produce()` runs in the default `ThreadPoolExecutor` via `loop.run_in_executor(None, _produce)`. Under concurrent requests the pool is unbounded. Should we pass a bounded executor to `run_in_executor`, or cap workers at the FastAPI/uvicorn worker count?
 
-5. **Error handling in the UI** — what is the recommended pattern for surfacing LLM errors (rate limits, auth failures, timeouts) cleanly in the Streamlit chat without crashing the session?
+5. **SSE client disconnect** — if Streamlit disconnects mid-stream (tab closed, network drop), the async generator receives `asyncio.CancelledError` but the producer thread running `stream_estimate` keeps going until the LLM finishes, wasting tokens and cost. How should we signal the producer thread to abort early?
 
-6. **Prompt caching (provider-native)** — Anthropic and OpenAI both offer server-side prefix caching that reduces input token cost for repeated system prompts. Our `SYSTEM_PROMPT` is large and identical across calls — is it worth enabling? How does it interact with our application-level cache?
+6. **Streamlit httpx timeout alignment** — `httpx.stream(..., timeout=120)` is hardcoded and disconnected from `LLM_TIMEOUT` and `LLM_NUM_RETRIES`. The correct upper bound is `LLM_TIMEOUT × (LLM_NUM_RETRIES + 1) × 2` (primary retries + fallback). Should this be derived from config automatically?
 
-7. **Roadmap to RAG** — at what point (number of examples, context size) does the CAG approach break down and a retrieval step becomes necessary? What would the first migration look like in this project?
+7. **Prompt caching (provider-native)** — Anthropic and OpenAI both offer server-side prefix caching for repeated system prompts. Our `SYSTEM_PROMPT` is large and identical across all calls. Is it worth enabling, and how does it interact with our application-level cache?
 
----
+8. **Roadmap to RAG** — at what point (number of examples, context size) does CAG break down and a retrieval step become necessary? What would the first migration look like in this project?
+
 
 ## What Claude Should Do
 - Update this `CLAUDE.md` after each session with a short summary of progress

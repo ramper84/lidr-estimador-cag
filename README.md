@@ -50,12 +50,15 @@ estimador-cag/
 │   ├── config.py             # Settings loaded from .env via pydantic-settings
 │   ├── logging_config.py     # Structlog setup — console (dev) / JSON (prod)
 │   ├── routers/
-│   │   └── estimations.py    # POST /api/v1/estimate — request/response schemas
+│   │   └── estimations.py    # POST /api/v1/estimate and POST /api/v1/estimate/stream
 │   ├── services/
 │   │   ├── llm_service.py    # LiteLLM Router, prompt building, cache integration
 │   │   └── cache_service.py  # ExactMatchCache (Redis), SemanticCache, MultiLevelCache
 │   └── context/
 │       └── examples.py       # Static estimation examples injected into the prompt
+├── tests/
+│   └── fixtures/
+│       └── transcriptions.py # Mock meeting transcripts for tests and local dev
 ├── streamlit_app.py          # Chat UI — run with: uv run streamlit run streamlit_app.py
 ├── .env                      # Local secrets (not committed)
 ├── .env.example              # Template for all env vars
@@ -67,8 +70,8 @@ estimador-cag/
 
 | Layer | File | Responsibility |
 |---|---|---|
-| **API** | `routers/estimations.py` | HTTP contract — validates input, maps output to JSON |
-| **Chat UI** | `streamlit_app.py` | Streamlit chat — streaming display, session history |
+| **API** | `routers/estimations.py` | HTTP contract — blocking JSON endpoint + SSE streaming endpoint |
+| **Chat UI** | `streamlit_app.py` | Streamlit chat — consumes SSE endpoint via httpx, sidebar, session history |
 | **Service** | `services/llm_service.py` | LLM routing, prompt building, cache lookup/store |
 | **Cache** | `services/cache_service.py` | L1 exact match (Redis) + L2 semantic (in-memory) |
 | **Context** | `context/examples.py` | Static CAG data — past estimations used to calibrate the model |
@@ -85,26 +88,31 @@ The service uses [LiteLLM Router](https://docs.litellm.ai/docs/routing) to abstr
 ```python
 Router(
     model_list=[
-        {"model_name": "estimator",          # primary — set by LLM_PROVIDER
-         "litellm_params": {"model": "...", "api_key": "..."}},
-        {"model_name": "estimator-fallback", # the other provider
-         "litellm_params": {"model": "...", "api_key": "..."}},
+        {"model_name": "estimator",
+         "litellm_params": {"model": "...", "api_key": "...", "timeout": 30}},
+        {"model_name": "estimator-fallback",
+         "litellm_params": {"model": "...", "api_key": "...", "timeout": 30}},
     ],
     fallbacks=[{"estimator": ["estimator-fallback"]}],
-    num_retries=2,
+    num_retries=2,   # configurable via LLM_NUM_RETRIES
 )
 ```
 
-**Provider selection** is driven by `LLM_PROVIDER` in `.env`:
+**Model selection** is driven by two env vars:
 
-| `LLM_PROVIDER` | Primary | Fallback |
+| Env var | Default | Purpose |
 |---|---|---|
-| `openai` (default) | `gpt-4o-mini` | `claude-haiku-4-5-20251001` |
-| `anthropic` | `claude-haiku-4-5-20251001` | `gpt-4o-mini` |
+| `LLM_MODEL` | `gpt-4o-mini` | Primary model |
+| `LLM_FALLBACK_MODEL` | `anthropic/claude-haiku-4-5-20251001` | Fallback model |
 
-`LLM_MODEL` overrides the primary model name. The fallback always uses the opposite provider.
+The provider (and therefore which API key to use) is inferred from the model name — no `LLM_PROVIDER` mapping needed. Swap both vars to reverse primary/fallback.
 
-**Fallback detection:** if the model that answered differs in provider from the configured primary, a `llm_fallback_used` warning is logged automatically.
+**Retry and timeout behaviour:**
+- `LLM_NUM_RETRIES` (default 2) — attempts on the primary before escalating to the fallback
+- `LLM_TIMEOUT` (default 30 s) — per-attempt wall-clock limit; prevents indefinite hangs
+- Sequence on a failing primary: attempt → retry 1 → retry 2 → fallback
+
+**Fallback detection:** if the responding model's provider differs from the primary's, a `llm_fallback_used` warning is logged automatically.
 
 ---
 
@@ -114,7 +122,7 @@ Every request passes through two cache layers before reaching the LLM.
 
 ### L1 — Exact Match (Redis)
 
-Cache key = SHA-256 of `{transcription + model + system_prompt}`. Because `SYSTEM_PROMPT` includes the CAG examples, any change to the example set automatically invalidates old cache entries — no manual cache busting required.
+Cache key = SHA-256 of `{transcription + model + system_prompt + max_tokens + thinking_budget}`. Because `SYSTEM_PROMPT` includes the CAG examples, any change to the example set automatically invalidates old entries — no manual cache busting required. Changing `LLM_MAX_TOKENS` or `LLM_THINKING_BUDGET` also produces a new key, preventing stale responses from being served under different generation parameters.
 
 - **Speed:** microseconds
 - **Scope:** shared across all workers and processes; survives restarts
@@ -222,13 +230,24 @@ Second identical request:
 
 ## Streamlit Chat UI
 
-A chat interface that streams the LLM response token-by-token. Reuses `llm_service` directly — no HTTP call, no duplication.
+A chat interface that streams the LLM response token-by-token. Requires the FastAPI server to be running — Streamlit calls `POST /api/v1/estimate/stream` via httpx rather than importing `llm_service` directly.
 
 ```bash
+# terminal 1
+uv run uvicorn app.main:app --reload
+
+# terminal 2
 uv run streamlit run streamlit_app.py
 ```
 
-Opens at `http://localhost:8501`. Paste any meeting transcript in the input box. The estimation appears as it is generated. Each assistant message shows a metadata caption:
+Opens at `http://localhost:8501`.
+
+**Sidebar** — always visible, shows three panels:
+- *System Prompt* — the full `SYSTEM_PROMPT` string (read-only, collapsed by default)
+- *CAG Examples* — the estimation examples injected into every call (collapsed)
+- *Last Call Metrics* — model name, input/output tokens, latency, and a cache-hit badge updated after each call
+
+**Chat area** — paste any meeting transcript. The estimation streams in token-by-token rendered as live markdown (headers, lists, and bold format correctly as they arrive). Each assistant message shows a metadata caption:
 
 ```
 Model: gpt-4o-mini | Tokens: 1847↑ 423↓ | Cost: $0.000531 | Latency: 3215 ms
@@ -288,16 +307,19 @@ cp .env.example .env
 Edit `.env`:
 
 ```env
-# LLM
+# LLM — at least one API key is required (app fails at startup if both are empty)
 OPENAI_API_KEY=sk-...
 ANTHROPIC_API_KEY=sk-ant-...
-LLM_PROVIDER="openai"           # "openai" or "anthropic" — determines primary vs fallback
-LLM_MODEL="gpt-4o-mini"        # overrides the primary model name
+LLM_MODEL="gpt-4o-mini"                              # primary model
+LLM_FALLBACK_MODEL="anthropic/claude-haiku-4-5-20251001"  # fallback model
 LLM_MAX_TOKENS=4000
+LLM_NUM_RETRIES=2                                    # retries on primary before fallback
+LLM_TIMEOUT=30                                       # seconds per attempt
 
 # App
 APP_ENV="development"           # "production" switches logs to JSON
 LOG_LEVEL="DEBUG"
+API_BASE_URL="http://localhost:8000"  # FastAPI base URL used by Streamlit
 
 # Cache
 CACHE_ENABLED=true
@@ -321,7 +343,7 @@ Without Redis, L1 is skipped silently and L2 (semantic, in-memory) still works.
 ## Running
 
 ```bash
-# FastAPI server
+# FastAPI server (required before starting Streamlit)
 uv run uvicorn app.main:app --reload
 
 # Streamlit chat UI (separate terminal)
@@ -361,9 +383,19 @@ Expected response shape:
 
 Send the same request again — `cache_hit` becomes `true` and `latency_ms` drops to single digits.
 
+### SSE stream endpoint
+
+```bash
+curl -N -X POST http://localhost:8000/api/v1/estimate/stream \
+  -H "Content-Type: application/json" \
+  -d '{"transcription": "The client needs a landing page with a contact form and HubSpot integration."}'
+```
+
+Output arrives as a series of SSE events: text chunks followed by a final `event: meta` JSON line with model, tokens, cost, latency, and cache metadata.
+
 ### Swagger UI
 
-`http://localhost:8000/docs` → `POST /api/v1/estimate`
+`http://localhost:8000/docs` → `POST /api/v1/estimate` or `POST /api/v1/estimate/stream`
 
 ### Health check
 
