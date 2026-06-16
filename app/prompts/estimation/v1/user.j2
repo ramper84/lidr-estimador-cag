@@ -1,0 +1,17 @@
+Project type: {{ project_type }}
+
+Please produce a development estimation for the following project.
+
+## Project Description
+
+{{ description }}
+
+{% if reference_projects %}
+## Reference Projects
+
+The following past projects from this organization may help calibrate the estimate:
+
+{% for project in reference_projects %}
+- **{{ project.name }}** — {{ project.summary }} (actual effort: {{ project.actual_hours }} hours)
+{% endfor %}
+{% endif %}

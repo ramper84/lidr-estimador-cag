@@ -1,0 +1,47 @@
+import hashlib
+from functools import lru_cache
+from pathlib import Path
+
+import structlog
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
+from app.schemas import EstimationRequest
+
+log = structlog.get_logger()
+
+_PROMPTS_DIR = Path(__file__).parent / "estimation"
+
+
+@lru_cache
+def _environment(version: str) -> Environment:
+    return Environment(
+        loader=FileSystemLoader(_PROMPTS_DIR / version),
+        undefined=StrictUndefined,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+
+
+def render_estimation_prompt(request: EstimationRequest, version: str = "v1") -> tuple[str, str]:
+    """Render (system, user) prompts for the estimation task at the given template version."""
+    env = _environment(version)
+    context = {
+        "description": request.description,
+        "project_type": request.project_type.value,
+        "detail_level": request.detail_level.value,
+        "output_format": request.output_format.value,
+        "reference_projects": request.reference_projects,
+    }
+    system = env.get_template("system.j2").render(**context)
+    user = env.get_template("user.j2").render(**context)
+
+    prompt_hash = hashlib.sha256(f"{system}\n{user}".encode()).hexdigest()
+    log.info(
+        "prompt_rendered",
+        prompt_version=version,
+        prompt_hash=prompt_hash,
+        system_chars=len(system),
+        user_chars=len(user),
+    )
+
+    return system, user

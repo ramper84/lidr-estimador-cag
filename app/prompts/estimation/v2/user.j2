@@ -1,0 +1,17 @@
+Project type: {{ project_type }}
+
+Estimate this:
+
+## Project Description
+
+{{ description }}
+
+{% if reference_projects %}
+## Reference Projects
+
+Actual past projects from this team — use them to calibrate, they're more reliable than the calibration examples above:
+
+{% for project in reference_projects %}
+- **{{ project.name }}** — {{ project.summary }} (actual: {{ project.actual_hours }}h)
+{% endfor %}
+{% endif %}

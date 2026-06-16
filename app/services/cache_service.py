@@ -81,13 +81,33 @@ class ExactMatchCache:
             log.warning("redis_set_failed", error=str(e))
 
 
+def _context_key(model: str, system_prompt: str, max_tokens: int, thinking_budget: int | None) -> str:
+    """Hash of the generation context (everything but the user text itself)."""
+    raw = json.dumps(
+        {
+            "model": model,
+            "system_prompt": system_prompt,
+            "max_tokens": max_tokens,
+            "thinking_budget": thinking_budget,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 class SemanticCache:
-    """L2 — cosine similarity over OpenAI embeddings, stored in memory."""
+    """L2 — cosine similarity over OpenAI embeddings, stored in memory.
+
+    Entries are bucketed by generation context (model, system prompt, max_tokens,
+    thinking_budget) so a semantic match can never cross prompt versions or
+    generation params — only rephrasings of the same request under the same
+    context are considered.
+    """
 
     def __init__(self, threshold: float, openai_api_key: str):
         self._threshold = threshold
         self._api_key = openai_api_key
-        self._entries: list[tuple[list[float], CacheEntry]] = []
+        self._entries: list[tuple[str, list[float], CacheEntry]] = []
 
     def _embed(self, text: str) -> list[float]:
         from openai import OpenAI
@@ -105,13 +125,22 @@ class SemanticCache:
         a, b = np.array(a), np.array(b)
         return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
 
-    def lookup(self, transcription: str) -> CacheEntry | None:
-        if not self._entries:
+    def lookup(
+        self,
+        transcription: str,
+        model: str,
+        system_prompt: str,
+        max_tokens: int,
+        thinking_budget: int | None,
+    ) -> CacheEntry | None:
+        context_key = _context_key(model, system_prompt, max_tokens, thinking_budget)
+        candidates = [(vec, entry) for key, vec, entry in self._entries if key == context_key]
+        if not candidates:
             return None
         try:
             vec = self._embed(transcription)
             best_score, best_entry = 0.0, None
-            for stored_vec, entry in self._entries:
+            for stored_vec, entry in candidates:
                 score = self._cosine_sim(vec, stored_vec)
                 if score > best_score:
                     best_score, best_entry = score, entry
@@ -121,9 +150,18 @@ class SemanticCache:
             pass
         return None
 
-    def store(self, transcription: str, entry: CacheEntry) -> None:
+    def store(
+        self,
+        transcription: str,
+        model: str,
+        system_prompt: str,
+        max_tokens: int,
+        thinking_budget: int | None,
+        entry: CacheEntry,
+    ) -> None:
         try:
-            self._entries.append((self._embed(transcription), entry))
+            context_key = _context_key(model, system_prompt, max_tokens, thinking_budget)
+            self._entries.append((context_key, self._embed(transcription), entry))
         except Exception:
             pass
 
@@ -152,7 +190,7 @@ class MultiLevelCache:
         if entry:
             return entry, "exact"
 
-        entry = self._l2.lookup(transcription)
+        entry = self._l2.lookup(transcription, model, system_prompt, max_tokens, thinking_budget)
         if entry:
             self._l1.set(transcription, model, system_prompt, max_tokens, thinking_budget, entry)
             return entry, "semantic"
@@ -170,4 +208,4 @@ class MultiLevelCache:
     ) -> None:
         """Store in both L1 and L2."""
         self._l1.set(transcription, model, system_prompt, max_tokens, thinking_budget, entry)
-        self._l2.store(transcription, entry)
+        self._l2.store(transcription, model, system_prompt, max_tokens, thinking_budget, entry)

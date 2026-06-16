@@ -8,6 +8,8 @@ from litellm import Router
 
 from app.config import settings
 from app.context.examples import ESTIMATION_EXAMPLES
+from app.prompts.loader import render_estimation_prompt
+from app.schemas import EstimationRequest
 from app.services.cache_service import CacheEntry, MultiLevelCache
 
 log = structlog.get_logger()
@@ -71,6 +73,7 @@ class StreamResult:
     latency_ms: float = 0.0
     cache_hit: bool = False
     cache_level: str = ""
+    fallback_used: bool = False
 
 
 @dataclass
@@ -144,12 +147,14 @@ def _safe_cost(response) -> float:
         return 0.0
 
 
-async def estimate(transcription: str) -> LLMResult:
+async def estimate(request: EstimationRequest, version: str = "v1") -> LLMResult:
+    system, user = render_estimation_prompt(request, version=version)
+
     # L1 → L2 cache lookup
     if _cache:
         start = time.perf_counter()
         entry, level = await asyncio.to_thread(
-            _cache.get, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT,
+            _cache.get, request.description, _PRIMARY_MODEL, system,
             settings.llm_max_tokens, settings.llm_thinking_budget,
         )
         if entry:
@@ -173,7 +178,10 @@ async def estimate(transcription: str) -> LLMResult:
                 cache_level=level,
             )
 
-    messages = _build_messages(transcription)
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
     log.info("llm_call_started", model=_PRIMARY_MODEL)
     start = time.perf_counter()
     try:
@@ -237,20 +245,22 @@ async def estimate(transcription: str) -> LLMResult:
             estimated_cost_usd=result.estimated_cost_usd,
         )
         await asyncio.to_thread(
-            _cache.set, transcription, _PRIMARY_MODEL, SYSTEM_PROMPT,
+            _cache.set, request.description, _PRIMARY_MODEL, system,
             settings.llm_max_tokens, settings.llm_thinking_budget, entry,
         )
 
     return result
 
 
-def stream_estimate(transcription: str, result: StreamResult):
+def stream_estimate(request: EstimationRequest, result: StreamResult, version: str = "v1"):
     """Synchronous generator — yields text chunks, populates *result* when done."""
+    system, user = render_estimation_prompt(request, version=version)
+
     # L1 → L2 cache lookup
     if _cache:
         start = time.perf_counter()
         entry, level = _cache.get(
-            transcription, _PRIMARY_MODEL, SYSTEM_PROMPT,
+            request.description, _PRIMARY_MODEL, system,
             settings.llm_max_tokens, settings.llm_thinking_budget,
         )
         if entry:
@@ -273,7 +283,10 @@ def stream_estimate(transcription: str, result: StreamResult):
             yield entry.content
             return
 
-    messages = _build_messages(transcription)
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
     chunks = []
     full_text = ""
 
@@ -312,6 +325,7 @@ def stream_estimate(transcription: str, result: StreamResult):
     result.estimated_cost_usd = _safe_cost(full)
 
     if result.provider != _provider_from_model(_PRIMARY_MODEL):
+        result.fallback_used = True
         log.warning(
             "llm_fallback_used",
             primary_model=_PRIMARY_MODEL,
@@ -332,9 +346,9 @@ def stream_estimate(transcription: str, result: StreamResult):
 
     if _cache:
         _cache.set(
-            transcription,
+            request.description,
             _PRIMARY_MODEL,
-            SYSTEM_PROMPT,
+            system,
             settings.llm_max_tokens,
             settings.llm_thinking_budget,
             CacheEntry(

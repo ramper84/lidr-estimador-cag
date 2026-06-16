@@ -23,6 +23,7 @@ estimador-cag/
 │   ├── main.py
 │   ├── config.py
 │   ├── logging_config.py
+│   ├── schemas.py
 │   ├── routers/
 │   │   ├── __init__.py
 │   │   └── estimations.py
@@ -30,10 +31,22 @@ estimador-cag/
 │   │   ├── __init__.py
 │   │   ├── llm_service.py
 │   │   └── cache_service.py
-│   └── context/
+│   ├── context/
+│   │   ├── __init__.py
+│   │   └── examples.py
+│   └── prompts/
 │       ├── __init__.py
-│       └── examples.py
+│       ├── loader.py
+│       └── estimation/
+│           ├── v1/  (system.j2, user.j2, examples.j2)
+│           └── v2/  (system.j2, user.j2, examples.j2)
+├── tests/
+│   ├── fixtures/
+│   └── prompts/
 ├── streamlit_app.py
+├── Dockerfile
+├── docker-compose.yml
+├── .dockerignore
 ├── .env
 ├── .env.example
 ├── .gitignore
@@ -53,10 +66,14 @@ estimador-cag/
 - `openai` / `anthropic`
 - `python-dotenv`
 - `litellm` — provider abstraction and automatic fallback routing
-- `streamlit` — chat UI
+- `streamlit` — form-based UI
 - `redis` — L1 exact match cache backend
 - `numpy` — cosine similarity for L2 semantic cache
 - `structlog` — structured logging (console in dev, JSON in prod)
+- `jinja2` — versioned prompt templates (`app/prompts/`)
+- `sse-starlette` — SSE streaming endpoint
+- `httpx` — Streamlit's HTTP client to the FastAPI service
+- `pytest` (dev) — template tests in `tests/prompts/`
 
 ---
 
@@ -111,25 +128,37 @@ Streamlit chat UI, LiteLLM Router, multi-level caching, and structured logging.
 - **Streamlit decoupled from llm_service** — replaced direct `stream_estimate` call with `httpx.stream` against the SSE endpoint; SSE parsed correctly (accumulates `data:` lines per event, joins with `\n` preserving newlines); renders via `st.empty()` + `placeholder.markdown(text + "▌")` for live markdown formatting
 - **Test fixtures** (`tests/fixtures/transcriptions.py`) — three realistic multi-speaker transcripts: HR SaaS (620 w), logistics tracking (695 w), e-learning platform (794 w); exported as `ALL_TRANSCRIPTS` dict
 
+### Session 4 — June 16, 2026 ✓
+Typed form replaces chat, prompt moved to versioned Jinja2 templates, cache correctness fix, Dockerized deployment.
+
+- **Schemas** (`app/schemas.py`) — `EstimationRequest` (`description`, `project_type`/`detail_level`/`output_format` enums, optional `reference_projects`) and `EstimationResponse` (`text`, `prompt_version`) replace the old free-text `transcription` contract
+- **Streamlit form** (`streamlit_app.py`) — chat replaced with `st.form`: text area + three enum selectboxes; prompt version picker moved to the sidebar ("Generation Settings"); shows only the current result, not an accumulating history; sidebar "Last Estimation" panel shows model, cost, latency, cache hit/level, and a fallback warning
+- **Prompt templates** (`app/prompts/`) — `loader.py` exposes `render_estimation_prompt(request, version="v1") -> tuple[str, str]`; Jinja2 `Environment` per version with `StrictUndefined`, `trim_blocks`, `lstrip_blocks`; each version directory (`estimation/v1/`, `estimation/v2/`) holds `system.j2` (role + conditional `output_format`/`detail_level` instructions + `{% include "examples.j2" %}`), `user.j2` (description + optional `reference_projects` loop), `examples.j2` (static few-shot calibration)
+- **v2 template** — deliberate variation: blunter "senior delivery lead" tone, mandatory `Confidence: XX%` closing line, fresh few-shot examples; selectable via `?prompt_version=v2` query param on both endpoints (default `v1`); an unknown version returns a clean `400`, not a `500`
+- **Reference projects** — `EstimationRequest.reference_projects: list[ReferenceProject] | None`; both templates render them with `{% for %}` when present, supplementing the static CAG examples with real past-project data points
+- **Prompt render logging** — `loader.py` logs a `prompt_rendered` structlog event per call with `prompt_version` and a SHA-256 hash of the rendered content, for production debugging
+- **Endpoint refactor** (`routers/estimations.py`) — both endpoints build `[system, user]` as two separate messages, no longer one concatenated f-string; `estimate()`/`stream_estimate()` in `llm_service.py` take `EstimationRequest` + `version` instead of a raw `transcription` string
+- **Cache correctness fix** — L1's key now hashes the *rendered* system prompt instead of the old static `SYSTEM_PROMPT`, so different `prompt_version`/`output_format`/`detail_level`/`project_type` combinations never collide. L2 (semantic) previously ignored generation context entirely — a real bug where switching `prompt_version` with the same description served the *other* version's cached response. Fixed by bucketing L2 entries by `_context_key(model, system_prompt, max_tokens, thinking_budget)` before doing cosine similarity within the bucket
+- **Template tests** (`tests/prompts/test_estimation_v1.py`) — 3 tests verifying the rendered output contains the description inside `## Project Description`, the `output_format` keyword only for the matching branch, and the detailed-only "per phase" assumptions instruction; pure template tests, no LLM calls, run in ~0.1s; `pytest` added as a dev dependency
+- **Dockerized deployment** — multi-stage `Dockerfile` (uv builder stage → slim `python:3.12-slim-bookworm` runtime, non-root user); `docker-compose.yml` with three services (`redis`, `api`, `streamlit`) sharing one built image; `REDIS_URL`/`API_BASE_URL` overridden to use Docker service-name DNS instead of `localhost`
+
 ---
 
 ## Questions for Live Session — June 16, 2026
 
-1. **Multi-turn estimation** — each transcript is currently independent (LLM sees only one call). If the user asks follow-up questions ("can you reduce the estimate if we remove the mobile app?"), how should `_build_messages()` be adapted to pass the full conversation history? What are the token-cost implications?
+1. **Multi-turn estimation** — each request is currently independent (LLM sees only one call). If the user asks follow-up questions ("can you reduce the estimate if we remove the mobile app?"), how should `render_estimation_prompt()` / `user.j2` be adapted to pass the full conversation history? What are the token-cost implications?
 
 2. **Measuring cache value** — `input_tokens=0` on cache hits means we lose the "would have spent X" signal. Should we log `tokens_saved` and `cost_saved_usd` from the original `CacheEntry` values?
 
-3. **Stale L2 cache** — we added `max_tokens` and `thinking_budget` to the L1 (exact match) key, but `SemanticCache.lookup()` only uses the transcription embedding. A semantic hit could return a response generated under different generation params. Should `CacheEntry` store those params and validate them on L2 lookup?
+3. **SSE thread pool exhaustion** — `_produce()` runs in the default `ThreadPoolExecutor` via `loop.run_in_executor(None, _produce)`. Under concurrent requests the pool is unbounded. Should we pass a bounded executor to `run_in_executor`, or cap workers at the FastAPI/uvicorn worker count?
 
-4. **SSE thread pool exhaustion** — `_produce()` runs in the default `ThreadPoolExecutor` via `loop.run_in_executor(None, _produce)`. Under concurrent requests the pool is unbounded. Should we pass a bounded executor to `run_in_executor`, or cap workers at the FastAPI/uvicorn worker count?
+4. **SSE client disconnect** — if Streamlit disconnects mid-stream (tab closed, network drop), the async generator receives `asyncio.CancelledError` but the producer thread running `stream_estimate` keeps going until the LLM finishes, wasting tokens and cost. How should we signal the producer thread to abort early?
 
-5. **SSE client disconnect** — if Streamlit disconnects mid-stream (tab closed, network drop), the async generator receives `asyncio.CancelledError` but the producer thread running `stream_estimate` keeps going until the LLM finishes, wasting tokens and cost. How should we signal the producer thread to abort early?
+5. **Streamlit httpx timeout alignment** — `httpx.stream(..., timeout=120)` is hardcoded and disconnected from `LLM_TIMEOUT` and `LLM_NUM_RETRIES`. The correct upper bound is `LLM_TIMEOUT × (LLM_NUM_RETRIES + 1) × 2` (primary retries + fallback). Should this be derived from config automatically?
 
-6. **Streamlit httpx timeout alignment** — `httpx.stream(..., timeout=120)` is hardcoded and disconnected from `LLM_TIMEOUT` and `LLM_NUM_RETRIES`. The correct upper bound is `LLM_TIMEOUT × (LLM_NUM_RETRIES + 1) × 2` (primary retries + fallback). Should this be derived from config automatically?
+6. **Prompt caching (provider-native)** — Anthropic and OpenAI both offer server-side prefix caching for repeated system prompts. Our rendered `system.j2` is large and identical for a given `(project_type, detail_level, output_format, prompt_version)` combination. Is it worth enabling, and how does it interact with our application-level cache?
 
-7. **Prompt caching (provider-native)** — Anthropic and OpenAI both offer server-side prefix caching for repeated system prompts. Our `SYSTEM_PROMPT` is large and identical across all calls. Is it worth enabling, and how does it interact with our application-level cache?
-
-8. **Roadmap to RAG** — at what point (number of examples, context size) does CAG break down and a retrieval step become necessary? What would the first migration look like in this project?
+7. **Roadmap to RAG** — at what point (number of examples, context size) does CAG break down and a retrieval step become necessary? `reference_projects` is a first step toward per-request dynamic context — what would the next migration look like?
 
 
 ## What Claude Should Do
