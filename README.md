@@ -14,36 +14,44 @@ The architecture is **CAG**: instead of retrieving context from an external stor
 Request (API or Streamlit form): EstimationRequest
   │
   ▼
+Input Guardrails — app/guardrails/check_input()
+  ├── Prompt injection detection (regex)
+  ├── PII detection (email, phone, IBAN, DNI/NIE)
+  └── OpenAI Moderation API (fail-open)
+  │  (GuardrailsError → 400 input_blocked)
+  ▼
+Multi-Level Cache (bucket = version:project_type:detail_level:output_format)
+  ├── L1: Exact match (Redis) ──► hit? → return immediately (cached=true)
+  └── L2: Semantic (Redis Stack vector search via redisvl) ──► similar? → promote to L1, return
+  │
+  ▼ (cache miss)
 Render prompt — app/prompts/loader.py, versioned (v1/, v2/, ...)
   ├── system.j2  → role + output_format/detail_level instructions + {% include "examples.j2" %}
   └── user.j2    → project description + reference_projects (if provided)
   │
   ▼
-Multi-Level Cache (key includes the *rendered* system prompt, so version/format/detail/type
-                    are all part of the cache key — no cross-contamination)
-  ├── L1: Exact match (Redis) ──► cache hit? → return immediately
-  └── L2: Semantic (in-memory embeddings, bucketed by the same context) ──► similar description? → return
-  │
-  ▼ (cache miss)
 LiteLLM Router
   ├── Primary  ──► LLM_MODEL
   └── Fallback ──► LLM_FALLBACK_MODEL (automatic on failure)
   │
   ▼
-[system] rendered system.j2
-[user]   rendered user.j2
+LLMResult / StreamResult (raw JSON text + tokens + cost + latency + fallback metadata)
   │
   ▼
-LLMResult / StreamResult (text + tokens + cost + latency + cache + fallback metadata)
+Parse + validate — EstimationResult (Pydantic model validators)
   │
   ▼
-Store in L1 + L2 cache for future requests
+Output Guardrails — app/guardrails/output.check()
+  └── Low confidence, per-phase confidence, PII in output (soft — returns warnings, never blocks)
   │
   ▼
-Response: EstimationResponse (JSON) / SSE stream
+Store in L1 + L2 cache (only clean, validated responses)
+  │
+  ▼
+Response: EstimationResponse (result + prompt_version + warnings + cached) / SSE stream
 ```
 
-No database. No vector store at this stage. The context travels in every call — just rendered dynamically now instead of hardcoded as an f-string.
+Redis Stack is the only external dependency: it backs both L1 (hash key-value) and L2 (vector index via the RediSearch module). The context (few-shot examples) travels in every call, rendered from versioned Jinja2 templates — no retrieval step yet.
 
 ---
 
@@ -90,10 +98,10 @@ estimador-cag/
 | **API** | `routers/estimations.py` | HTTP contract — blocking JSON endpoint + SSE streaming endpoint, `?prompt_version=` query param |
 | **Form UI** | `streamlit_app.py` | Streamlit form — consumes SSE endpoint via httpx, sidebar with generation settings + last-result metrics |
 | **Schema** | `schemas.py` | Request/response contract — typed enums, optional `reference_projects` |
-| **Service** | `services/llm_service.py` | LLM routing, cache lookup/store, delegates prompt rendering to `prompts/loader.py` |
+| **Service** | `services/llm_service.py` | Pure LLM routing — delegates prompt rendering, no cache logic |
 | **Prompts** | `prompts/loader.py` | Versioned Jinja2 template rendering — `render_estimation_prompt(request, version)` |
-| **Cache** | `services/cache_service.py` | L1 exact match (Redis) + L2 semantic (in-memory), both keyed on the rendered prompt |
-| **Context** | `context/examples.py` | Static few-shot data referenced by `v1`'s `examples.j2` |
+| **Cache** | `services/cache_service.py` | L1 exact match (Redis) + L2 semantic (Redis Stack via redisvl), write only after guardrails |
+| **Guardrails** | `guardrails/` | Input checks (injection, PII, moderation) + output quality checks (confidence, PII) |
 | **Logging** | `logging_config.py` | Structured logging configuration (dev vs prod) |
 | **Config** | `config.py` | Environment settings — models, API keys, cache, timeouts |
 | **Entry point** | `main.py` | App bootstrap — mounts routers, exposes /health |
@@ -141,37 +149,29 @@ Every request passes through two cache layers before reaching the LLM.
 
 ### L1 — Exact Match (Redis)
 
-Cache key = SHA-256 of `{description + model + rendered_system_prompt + max_tokens + thinking_budget}`. The system prompt is the *rendered* output of `render_estimation_prompt()` — it already varies by `prompt_version`, `output_format`, `detail_level`, and `project_type` (see [Prompt Templates](#prompt-templates)), so a request with the same description but different form selections always produces a different key. Any change to the CAG examples, or switching `prompt_version`, automatically invalidates old entries — no manual cache busting required. Changing `LLM_MAX_TOKENS` or `LLM_THINKING_BUDGET` also produces a new key.
+Cache key = SHA-256 of `{description + bucket}` where `bucket = "v1:web_saas:detailed:phases_table"`. The bucket encodes `prompt_version`, `project_type`, `detail_level`, and `output_format` explicitly — requests with the same description but different form selections always produce different keys, and switching `prompt_version` automatically isolates old entries without manual cache busting.
 
 - **Speed:** microseconds
 - **Scope:** shared across all workers and processes; survives restarts
-- **Requires:** a running Redis instance
+- **Requires:** Redis Stack (same instance as L2)
 - **TTL:** 24 hours by default (`CACHE_TTL`)
 
-**Redis is required for L1 to work.** If Redis is not reachable, L1 silently skips (a `redis_get_failed` warning is logged) and the request falls through to L2. To run Redis locally:
+If Redis is unreachable, L1 silently skips (`redis_get_failed` warning logged) and the request falls through to L2.
 
-```bash
-# native
-redis-server
+### L2 — Semantic Cache (Redis Stack)
 
-# or via Docker
-docker run -d -p 6379:6379 redis:alpine
-```
+Embeds the description with `text-embedding-3-small` (1 536 dims), then runs a vector range query in Redis Stack via [`redisvl`](https://redisvl.com/)'s `SemanticCache`. Entries are filtered by the same bucket string before any similarity comparison happens, so a semantic match can never cross prompt versions, output formats, detail levels, or project types.
 
-**Alternative without Redis:** replace `ExactMatchCache` with an in-memory dict. Same key logic, zero infrastructure, but cache is lost on restart and is not shared across processes. Sufficient for single-process development.
+- **Speed:** 50–150 ms (one embedding API call + one Redis vector query per lookup)
+- **Scope:** shared across all workers and processes; survives restarts (backed by Redis, not RAM)
+- **Requires:** Redis Stack (RediSearch module) + OpenAI API key (for `text-embedding-3-small`)
+- **Threshold:** `SEMANTIC_THRESHOLD` (default `0.92`, cosine similarity) — lower = more hits but higher risk of serving a wrong response
 
-### L2 — Semantic Cache (in-memory)
+**Why bucketing beats system-prompt hashing:** the old L2 bucketed by SHA-256 of the rendered system prompt — correct but opaque. The bucket string (`v1:web_saas:detailed:phases_table`) is human-readable, stable across prompt wording tweaks that don't change generation params, and requires no re-hash when params change. It also lets future dashboard queries filter by dimension rather than decoding a hash.
 
-Embeds the description with `text-embedding-3-small`, then does cosine similarity search against stored embeddings *within the same generation context* — entries are bucketed by `_context_key(model, system_prompt, max_tokens, thinking_budget)` before any similarity comparison happens. If the best match within that bucket exceeds the similarity threshold (default `0.95`), the cached response is returned.
+**Embedding computed once per L1 miss:** the embedding is computed in `MultiLevelCache.get()` and returned alongside the result. The router passes it unchanged to `MultiLevelCache.set()`, which forwards it to both L1 (as part of the key hash) and L2 (`store(vector=...)`). No second embedding call on a full miss.
 
-- **Speed:** milliseconds (one embedding API call per lookup)
-- **Scope:** in-memory, per process — lost on restart
-- **Requires:** OpenAI API key (for embeddings)
-- **Threshold:** `SEMANTIC_THRESHOLD` — start at `0.95` and tune with real data
-
-This layer catches reformulations: two descriptions of the same project written differently hash to different SHA-256 keys but have cosine similarity > 0.95 and will share a cached response — **as long as they were requested under the same context** (same model, rendered system prompt, `max_tokens`, `thinking_budget`).
-
-**Why the bucketing matters:** without it, switching `?prompt_version=v1` to `?prompt_version=v2` with the *identical* description would embed to the same vector and match itself with similarity 1.0 — silently returning v1's response for a v2 request (this was a real bug, caught and fixed). Bucketing first means a semantic match can never cross prompt versions, output formats, detail levels, or project types.
+**Cache write is after guardrails:** the write is the last step in the router, after `_parse_result()` validates Pydantic schema and `output_guardrails.check()` runs. A hallucinated or structurally invalid response never enters the cache — it's rejected with a `502` before reaching the write path.
 
 On a semantic hit, the entry is promoted to L1 so the next identical query resolves without another embedding call.
 
@@ -181,21 +181,42 @@ On a semantic hit, the entry is promoted to L1 so the next identical query resol
 incoming request
        │
        ▼
-L1 exact match? ──YES──► return (microseconds) ──► done
+Input guardrails ──BLOCKED──► 400
+       │ PASS
+       ▼
+L1 exact match? ──YES──► return cached=true (microseconds)
        │ NO
        ▼
-L2 semantic match? ──YES──► promote to L1 → return (ms) ──► done
-       │ NO
-       ▼
-LLM call (seconds)
+Compute embedding (text-embedding-3-small, ~80 ms)
        │
        ▼
-store in L1 + L2 ──► return
+L2 semantic match? ──YES──► promote to L1 → return cached=true (~100 ms total)
+       │ NO
+       ▼
+LLM call (2–5 s)
+       │
+       ▼
+Parse + validate (Pydantic) ──FAIL──► 502
+       │ PASS
+       ▼
+Output guardrails (soft — appends warnings)
+       │
+       ▼
+Write to L1 + L2 (reuse pre-computed embedding) ──► return cached=false
 ```
 
-### Cache metadata
+### Cache metadata in responses
 
-`POST /api/v1/estimate` returns only `{text, prompt_version}` — deliberately minimal. Cache/cost/latency metadata is logged server-side (see [Structured Logging](#structured-logging)) but not part of that response contract.
+`POST /api/v1/estimate` includes `cached: bool` in the response body:
+
+```json
+{
+  "result": { ... },
+  "prompt_version": "v1",
+  "warnings": [],
+  "cached": true
+}
+```
 
 `POST /api/v1/estimate/stream` exposes the full picture in its final `event: meta` SSE event:
 
@@ -207,12 +228,43 @@ store in L1 + L2 ──► return
   "input_tokens": 0,
   "output_tokens": 0,
   "estimated_cost_usd": 0.0,
-  "latency_ms": 1.2,
+  "latency_ms": 98.4,
   "cache_hit": true,
-  "cache_level": "exact",   // "exact", "semantic", or "" (LLM call)
+  "cache_level": "semantic",
   "fallback_used": false
 }
 ```
+
+---
+
+## Guardrails
+
+Every request passes through two guardrail stages: input (before the cache and LLM) and output (after the LLM, before the cache write).
+
+### Input guardrails (`app/guardrails/check_input`)
+
+Three checks, run in order. Any failure raises `GuardrailsError`; the router returns `400 {"error": "input_blocked", "reasons": [...]}` and the LLM is never called.
+
+| Check | File | Mechanism | Configurable |
+|---|---|---|---|
+| Prompt injection | `injection.py` | Regex patterns for common override phrases | `INJECTION_CHECK_ENABLED` |
+| PII detection | `pii.py` | Regex for email, phone, IBAN, DNI/NIE | `PII_CHECK_ENABLED` |
+| Content moderation | `moderation.py` | OpenAI Moderation API (`text-moderation-latest`) | `MODERATION_ENABLED` |
+
+Moderation is **fail-open**: if the OpenAI API is unreachable, the check is skipped with a `moderation_api_failed` warning rather than blocking the request.
+
+### Output guardrails (`app/guardrails/output.check`)
+
+Soft checks — they append strings to `EstimationResponse.warnings` but never raise or block. The response is returned and the result is still cached.
+
+- Overall `confidence_pct < MIN_CONFIDENCE_THRESHOLD` (default 30) on non-out-of-scope responses
+- Any `Phase.confidence_pct < 20`
+- PII patterns detected in the generated text
+
+### Guardrail logging
+
+At startup: `guardrails_initialized` (info) with enabled/disabled state of all three input checks.  
+Per request: `guardrail_executed` or `guardrail_skipped` (debug) per check, so you can trace exactly which checks ran.
 
 ---
 
@@ -231,15 +283,24 @@ The app uses [structlog](https://www.structlog.org/) for machine-parseable, cont
 
 | Event | Level | Where | Key fields |
 |---|---|---|---|
+| `guardrails_initialized` | info | `main.py` startup | `injection_check`, `pii_check`, `moderation`, `min_confidence_threshold` |
+| `guardrail_executed` | debug | guardrails | `guardrail` (`injection`/`pii`/`moderation`), `blocked` |
+| `guardrail_skipped` | debug | guardrails | `guardrail`, `reason` (disabled or no key) |
+| `input_guardrails_blocked` | warning | guardrails | `reasons`, `chars` |
+| `input_guardrails_passed` | info | guardrails | `chars` |
+| `output_guardrails_passed` | debug | guardrails | — |
+| `output_guardrails_warnings` | warning | guardrails | `count` |
+| `moderation_api_failed` | warning | guardrails | `error` |
 | `estimation_request_received` | info | router | `request_id`, `chars`, `project_type`, `detail_level`, `output_format`, `prompt_version` |
-| `estimation_request_completed` | info | router | `request_id`, `model`, `provider`, `cache_hit`, `latency_ms` |
-| `prompt_rendered` | info | `prompts/loader.py` | `prompt_version`, `prompt_hash` (SHA-256 of system+user), `system_chars`, `user_chars` |
-| `llm_call_resolved` / `llm_stream_resolved` | info | service | `cache_hit=true`, `cache_level`, `model`, `latency_ms` |
+| `estimation_request_completed` | info | router | `request_id`, `model`, `provider`, `cache_hit`, `latency_ms`, `warnings` |
+| `prompt_rendered` | info | `prompts/loader.py` | `prompt_version`, `prompt_hash` (SHA-256 of rendered content) |
+| `semantic_cache_lookup` | debug | cache | `bucket`, `score`, `hit` |
 | `llm_call_started` / `llm_stream_started` | info | service | `model` |
 | `llm_call_completed` / `llm_stream_completed` | info | service | `model`, `provider`, `tokens_in`, `tokens_out`, `cost_usd`, `latency_ms` |
 | `llm_fallback_used` | warning | service | `primary_model`, `fallback_model`, `fallback_provider` |
 | `llm_call_failed` / `llm_stream_failed` | error | service | `error_type`, `error_msg`, `latency_ms` |
 | `redis_get_failed` / `redis_set_failed` | warning | cache | `error` |
+| `semantic_cache_lookup_failed` / `semantic_cache_store_failed` | warning | cache | `error` |
 
 Each request through the FastAPI router gets a unique `request_id` (UUID) bound via `log.bind()` — all log entries for that request carry it automatically.
 
@@ -402,18 +463,22 @@ API_BASE_URL="http://localhost:8000"  # FastAPI base URL used by Streamlit
 CACHE_ENABLED=true
 REDIS_URL="redis://localhost:6379"
 CACHE_TTL=86400                 # seconds — 24 h
-SEMANTIC_THRESHOLD=0.95         # cosine similarity threshold for L2 cache
+SEMANTIC_THRESHOLD=0.92         # cosine similarity threshold for L2 (distance = 1 - threshold)
+
+# Guardrails
+INJECTION_CHECK_ENABLED=true
+PII_CHECK_ENABLED=true
+MODERATION_ENABLED=true         # requires OPENAI_API_KEY
+MIN_CONFIDENCE_THRESHOLD=30     # output guardrail — warn if overall confidence below this
 ```
 
-**Redis (optional for L1 cache):**
+**Redis Stack (required for both L1 and L2):**
 
 ```bash
-redis-server
-# or
-docker run -d -p 6379:6379 redis:alpine
+docker run -d -p 6379:6379 redis/redis-stack-server:latest
 ```
 
-Without Redis, L1 is skipped silently and L2 (semantic, in-memory) still works.
+Vanilla `redis-server` works for L1 (key-value) but L2 vector search requires the RediSearch module bundled in Redis Stack. Without any Redis, both L1 and L2 are silently skipped and every request goes to the LLM.
 
 ---
 
@@ -439,9 +504,11 @@ Three services, defined in `docker-compose.yml`:
 
 | Service | Image | Port |
 |---|---|---|
-| `redis` | `redis:alpine` | `6379` |
+| `redis` | `redis/redis-stack-server:latest` | `6379` |
 | `api` | built from `Dockerfile` | `8000` |
 | `streamlit` | same built image, different `command:` | `8501` |
+
+> **Note:** Redis Stack (not vanilla Redis) is required for L2 vector search. If you have an existing `redis_data` volume written by a plain Redis image, remove it first with `docker compose down -v` — Redis Stack runs Redis 7.x and cannot read RDB files written by Redis 8.x.
 
 `api` and `streamlit` share **one image** — only `api` declares `build:`; `streamlit` references the resulting `image: estimador-cag:latest` tag directly. (Giving both services their own `build:` block, even pointing at the same Dockerfile, makes Compose treat them as separate build targets that race to write the same tag — caught this while validating the setup.)
 
@@ -476,12 +543,20 @@ Expected response shape:
 
 ```json
 {
-  "text": "## Estimation: Landing Page with CRM Integration\n\n...",
-  "prompt_version": "v1"
+  "result": {
+    "summary": "...",
+    "total_duration_weeks": 6,
+    "total_cost_usd": 18000,
+    "confidence_pct": 82,
+    "phases": [ ... ]
+  },
+  "prompt_version": "v1",
+  "warnings": [],
+  "cached": false
 }
 ```
 
-Send the same request again and check the logs — `llm_call_resolved cache_hit=True` instead of a fresh `llm_call_completed`.
+Send the same request again — `"cached": true` in the response and `cache_hit=True` in the logs.
 
 **Try `v2`:**
 

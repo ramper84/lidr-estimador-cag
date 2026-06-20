@@ -1,50 +1,130 @@
 ### Example 1 — TableTime: Restaurant Reservation & Table Management SaaS
-Project summary: A SaaS product for independent restaurants to manage table reservations, walk-in waitlists, and floor-plan seating assignments, with a customer-facing booking widget embeddable on the restaurant's own website.
+Project summary: A SaaS product for independent restaurants to manage table reservations, walk-in waitlists, and floor-plan seating assignments, with a customer-facing booking widget.
 
-Estimation:
-| Phase | Description | Hours |
-|---|---|---|
-| UI/UX Design | Booking widget, floor-plan editor, host dashboard | 45 |
-| Backend API | Reservation CRUD, table/seating logic, conflict detection | 70 |
-| Booking widget | Embeddable JS widget, availability calendar | 35 |
-| Notifications | Email/SMS confirmations and reminders | 20 |
-| Testing & QA | Manual and automated test coverage | 25 |
-
-**Total estimate: 195 hours**
-**Recommended team: 2 full-stack developers + 1 UX designer (part-time)**
-**Estimated duration: 6–7 weeks**
+{
+  "summary": "A restaurant reservation SaaS covering table management, waitlist, and an embeddable booking widget. The main risk is the floor-plan editor UI complexity, which could expand scope.",
+  "total_duration_weeks": 9,
+  "total_cost_usd": 18500,
+  "confidence_pct": 82,
+  "phases": [
+    {
+      "name": "UI/UX Design",
+      "duration_weeks": 2,
+      "cost_usd": 4500,
+      "confidence_pct": 90,
+      "assumptions": ["Design system and brand guidelines provided by client", "Floor-plan editor covers up to 30 tables"]
+    },
+    {
+      "name": "Backend API",
+      "duration_weeks": 3,
+      "cost_usd": 7000,
+      "confidence_pct": 85,
+      "assumptions": ["PostgreSQL, no custom reservation conflict logic beyond simple time-slot locking"]
+    },
+    {
+      "name": "Booking widget",
+      "duration_weeks": 2,
+      "cost_usd": 3500,
+      "confidence_pct": 80,
+      "assumptions": ["Embeds via script tag, no iframe constraints", "Availability calendar limited to 60-day window"]
+    },
+    {
+      "name": "Notifications & QA",
+      "duration_weeks": 2,
+      "cost_usd": 3500,
+      "confidence_pct": 78,
+      "assumptions": ["Email via SendGrid, SMS via Twilio — both accounts pre-configured by client"]
+    }
+  ]
+}
 
 ---
 
 ### Example 2 — PocketLedger: Personal Finance Tracking Mobile App
-Project summary: A mobile app (iOS/Android) for individuals to track expenses across multiple bank accounts via Plaid integration, categorize spending automatically, and view monthly budget summaries.
+Project summary: A mobile app (iOS/Android) for individuals to track expenses across multiple bank accounts via Plaid integration, with automatic categorization and monthly budget summaries.
 
-Estimation:
-| Phase | Description | Hours |
-|---|---|---|
-| UI/UX Design | Onboarding, dashboard, budget views | 50 |
-| Mobile app (React Native) | Core screens, navigation, local state | 90 |
-| Plaid integration | Account linking, transaction sync, webhooks | 40 |
-| Categorization engine | Rule-based + ML-assisted spend categorization | 35 |
-| Testing & QA | Manual and automated test coverage | 30 |
-
-**Total estimate: 245 hours**
-**Recommended team: 2 mobile developers + 1 backend developer (part-time) + 1 UX designer (part-time)**
-**Estimated duration: 8–9 weeks**
+{
+  "summary": "A cross-platform finance app with Plaid bank integration and ML-assisted categorization. Plaid sandbox access confirmed; production approval timeline is outside our control and may delay launch.",
+  "total_duration_weeks": 11,
+  "total_cost_usd": 24500,
+  "confidence_pct": 75,
+  "phases": [
+    {
+      "name": "UI/UX Design",
+      "duration_weeks": 2,
+      "cost_usd": 5000,
+      "confidence_pct": 90,
+      "assumptions": ["Mobile-first, iOS and Android share one React Native codebase"]
+    },
+    {
+      "name": "Mobile app (React Native)",
+      "duration_weeks": 4,
+      "cost_usd": 9000,
+      "confidence_pct": 80,
+      "assumptions": ["Dashboard, transaction list, budget views only — no social features"]
+    },
+    {
+      "name": "Plaid integration",
+      "duration_weeks": 2,
+      "cost_usd": 4000,
+      "confidence_pct": 70,
+      "assumptions": ["Plaid Sandbox available immediately; production approval can take 2–4 weeks"]
+    },
+    {
+      "name": "Categorization engine",
+      "duration_weeks": 2,
+      "cost_usd": 3500,
+      "confidence_pct": 65,
+      "assumptions": ["Rule-based first pass with optional ML override; training data supplied by client"]
+    },
+    {
+      "name": "QA & release",
+      "duration_weeks": 1,
+      "cost_usd": 3000,
+      "confidence_pct": 85,
+      "assumptions": ["App Store and Play Store accounts already active"]
+    }
+  ]
+}
 
 ---
 
 ### Example 3 — ApprovalFlow: Internal Marketing Campaign Approval Tool
-Project summary: An internal web tool for a marketing team to submit campaign assets (copy, images, budget) for a multi-step approval workflow involving legal, brand, and finance reviewers, with an audit trail and Slack notifications.
+Project summary: An internal web tool for a marketing team to submit campaign assets for a multi-step approval workflow involving legal, brand, and finance reviewers, with audit trail and Slack notifications.
 
-Estimation:
-| Phase | Description | Hours |
-|---|---|---|
-| UI/UX Design | Submission form, reviewer dashboard | 25 |
-| Backend API | Workflow engine, role-based routing, audit log | 55 |
-| Slack integration | Notifications on submission/approval/rejection | 15 |
-| Testing & QA | Manual and automated test coverage | 20 |
-
-**Total estimate: 115 hours**
-**Recommended team: 1 full-stack developer + 1 UX designer (part-time)**
-**Estimated duration: 4 weeks**
+{
+  "summary": "A lightweight internal approval workflow tool with role-based routing and a Slack integration for notifications. Low risk given the constrained scope and internal-only audience.",
+  "total_duration_weeks": 6,
+  "total_cost_usd": 11500,
+  "confidence_pct": 90,
+  "phases": [
+    {
+      "name": "UI/UX Design",
+      "duration_weeks": 1,
+      "cost_usd": 2500,
+      "confidence_pct": 92,
+      "assumptions": ["Simple admin UI, no public-facing pages", "3 reviewer roles: legal, brand, finance"]
+    },
+    {
+      "name": "Backend API & workflow engine",
+      "duration_weeks": 3,
+      "cost_usd": 5500,
+      "confidence_pct": 88,
+      "assumptions": ["State machine: draft → pending → approved/rejected", "Audit log stored in PostgreSQL"]
+    },
+    {
+      "name": "Slack integration",
+      "duration_weeks": 1,
+      "cost_usd": 1500,
+      "confidence_pct": 90,
+      "assumptions": ["Slack Bot token and workspace access provided by client IT"]
+    },
+    {
+      "name": "QA & deployment",
+      "duration_weeks": 1,
+      "cost_usd": 2000,
+      "confidence_pct": 92,
+      "assumptions": ["Deployed on internal Kubernetes cluster managed by client DevOps"]
+    }
+  ]
+}

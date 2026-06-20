@@ -1,19 +1,70 @@
 import asyncio
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 
 import structlog
 from fastapi import APIRouter, HTTPException, Query
 from jinja2 import TemplateNotFound
+from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
-from app.schemas import EstimationRequest, EstimationResponse
+from app.config import settings
+from app.guardrails import GuardrailsError, check_input
+from app.guardrails import output as output_guardrails
+from app.schemas import EstimationRequest, EstimationResponse, EstimationResult
+from app.services.cache_service import MultiLevelCache, build_bucket_key, build_cache
 from app.services.llm_service import StreamResult, estimate, stream_estimate
 
 log = structlog.get_logger()
 
 router = APIRouter(prefix="/api/v1", tags=["estimations"])
+
+_cache: MultiLevelCache | None = (
+    build_cache(
+        redis_url=settings.redis_url,
+        ttl=settings.cache_ttl,
+        threshold=settings.semantic_threshold,
+        openai_api_key=settings.openai_api_key,
+    )
+    if settings.cache_enabled
+    else None
+)
+
+
+def _extract_json(text: str) -> str:
+    """Strip a markdown code fence if the LLM wrapped the JSON in one."""
+    text = text.strip()
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+def _parse_result(raw: str) -> EstimationResult:
+    extracted = _extract_json(raw)
+    try:
+        return EstimationResult.model_validate_json(extracted)
+    except ValidationError:
+        # LLMs frequently state totals that don't match the sum of their own
+        # phases due to rounding.  Auto-correct those two fields from the
+        # phase sums and retry validation.  Structural errors (missing fields,
+        # wrong types) will raise again on the second attempt.
+        data = json.loads(extracted)
+        phases = data.get("phases", [])
+        sum_weeks = sum(p.get("duration_weeks", 0) for p in phases)
+        sum_cost = sum(p.get("cost_usd", 0) for p in phases)
+        log.warning(
+            "estimation_totals_corrected",
+            llm_weeks=data.get("total_duration_weeks"),
+            llm_cost=data.get("total_cost_usd"),
+            corrected_weeks=sum_weeks or data.get("total_duration_weeks", 1),
+            corrected_cost=sum_cost,
+        )
+        data["total_duration_weeks"] = sum_weeks or data.get("total_duration_weeks", 1)
+        data["total_cost_usd"] = sum_cost
+        return EstimationResult.model_validate(data)
 
 
 @router.post("/estimate", response_model=EstimationResponse)
@@ -32,20 +83,70 @@ async def create_estimation(
     )
 
     try:
-        result = await estimate(request, version=prompt_version)
+        await asyncio.to_thread(check_input, request.description)
+    except GuardrailsError as e:
+        req_log.warning("input_blocked", reasons=e.reasons)
+        raise HTTPException(status_code=400, detail={"error": "input_blocked", "reasons": e.reasons})
+
+    # Cache lookup — after guardrails, before LLM
+    cache_result: EstimationResult | None = None
+    cache_level = ""
+    embedding: list[float] | None = None
+    bucket = ""
+
+    if _cache:
+        bucket = build_bucket_key(request, prompt_version)
+        cache_result, cache_level, embedding = await asyncio.to_thread(
+            _cache.get, request.description, bucket
+        )
+
+    if cache_result is not None:
+        req_log.info(
+            "estimation_request_completed",
+            cache_hit=True,
+            cache_level=cache_level,
+        )
+        return EstimationResponse(
+            result=cache_result,
+            prompt_version=prompt_version,
+            cached=True,
+        )
+
+    # LLM call
+    try:
+        llm_result = await estimate(request, version=prompt_version)
     except TemplateNotFound:
         raise HTTPException(status_code=400, detail=f"Unknown prompt_version: {prompt_version}")
 
+    try:
+        parsed = _parse_result(llm_result.estimation)
+    except (ValidationError, ValueError, Exception) as e:
+        req_log.error("estimation_parse_failed", error=str(e))
+        raise HTTPException(status_code=502, detail=f"LLM returned invalid estimation JSON: {e}")
+
+    warnings = output_guardrails.check(parsed, request)
+
+    # Cache write — only after successful parse and output guardrails
+    if _cache:
+        await asyncio.to_thread(_cache.set, request.description, bucket, parsed, embedding)
+
     req_log.info(
         "estimation_request_completed",
-        model=result.model,
-        provider=result.provider,
-        cache_hit=result.cache_hit,
-        cache_level=result.cache_level,
-        latency_ms=result.latency_ms,
+        model=llm_result.model,
+        provider=llm_result.provider,
+        cache_hit=False,
+        latency_ms=llm_result.latency_ms,
+        phases=len(parsed.phases),
+        warnings=len(warnings),
+        fallback_used=llm_result.fallback_used,
     )
 
-    return EstimationResponse(text=result.estimation, prompt_version=prompt_version)
+    return EstimationResponse(
+        result=parsed,
+        prompt_version=prompt_version,
+        warnings=warnings,
+        cached=False,
+    )
 
 
 @router.post("/estimate/stream")
@@ -59,6 +160,40 @@ async def stream_estimation(
     )
 
     async def event_generator():
+        try:
+            await asyncio.to_thread(check_input, request.description)
+        except GuardrailsError as e:
+            req_log.warning("input_blocked", reasons=e.reasons)
+            yield {"event": "error", "data": json.dumps({"error": "input_blocked", "reasons": e.reasons})}
+            return
+
+        # Cache lookup — after guardrails, before LLM
+        cache_result: EstimationResult | None = None
+        cache_level = ""
+        embedding: list[float] | None = None
+        bucket = ""
+
+        if _cache:
+            bucket = build_bucket_key(request, prompt_version)
+            cache_result, cache_level, embedding = await asyncio.to_thread(
+                _cache.get, request.description, bucket
+            )
+
+        if cache_result is not None:
+            req_log.info("stream_request_completed", cache_hit=True, cache_level=cache_level)
+            meta = {
+                "prompt_version": prompt_version,
+                "result": cache_result.model_dump(),
+                "warnings": [],
+                "cache_hit": True,
+                "cache_level": cache_level,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            yield {"data": cache_result.model_dump_json()}
+            yield {"event": "meta", "data": json.dumps(meta)}
+            return
+
+        # LLM stream
         stream_result = StreamResult()
         queue: asyncio.Queue[str | None] = asyncio.Queue()
         loop = asyncio.get_running_loop()
@@ -74,6 +209,7 @@ async def stream_estimation(
 
         loop.run_in_executor(None, _produce)
 
+        accumulated = ""
         while True:
             chunk = await queue.get()
             if chunk is None:
@@ -81,22 +217,41 @@ async def stream_estimation(
             if isinstance(chunk, str) and chunk.startswith("\x00ERROR:"):
                 yield {"event": "error", "data": chunk[7:]}
                 return
+            accumulated += chunk
             yield {"data": chunk}
+
+        try:
+            parsed = _parse_result(accumulated)
+        except Exception as e:
+            req_log.error("stream_parse_failed", error=str(e))
+            yield {"event": "error", "data": f"LLM returned invalid estimation JSON: {e}"}
+            return
+
+        warnings = output_guardrails.check(parsed, request)
+
+        # Cache write — only after successful parse and output guardrails
+        if _cache and bucket:
+            await asyncio.to_thread(_cache.set, request.description, bucket, parsed, embedding)
 
         meta = {
             "prompt_version": prompt_version,
+            "result": parsed.model_dump(),
+            "warnings": warnings,
             "model": stream_result.model,
             "provider": stream_result.provider,
             "input_tokens": stream_result.input_tokens,
             "output_tokens": stream_result.output_tokens,
             "estimated_cost_usd": stream_result.estimated_cost_usd,
             "latency_ms": stream_result.latency_ms,
-            "cache_hit": stream_result.cache_hit,
-            "cache_level": stream_result.cache_level,
+            "cache_hit": False,
+            "cache_level": "",
             "fallback_used": stream_result.fallback_used,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        req_log.info("stream_request_completed", **{k: v for k, v in meta.items() if k != "timestamp"})
+        req_log.info(
+            "stream_request_completed",
+            **{k: v for k, v in meta.items() if k not in ("timestamp", "result", "warnings")},
+        )
         yield {"event": "meta", "data": json.dumps(meta)}
 
     return EventSourceResponse(event_generator())

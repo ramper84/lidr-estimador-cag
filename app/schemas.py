@@ -1,6 +1,6 @@
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ProjectType(str, Enum):
@@ -28,6 +28,64 @@ class ReferenceProject(BaseModel):
     actual_hours: int
 
 
+class Phase(BaseModel):
+    name: str
+    duration_weeks: int = Field(ge=1, le=52)
+    cost_usd: int = Field(ge=0)
+    confidence_pct: int = Field(ge=0, le=100)
+    assumptions: list[str]
+
+
+_OUT_OF_SCOPE_PREFIX = "Out of scope:"
+
+
+class EstimationResult(BaseModel):
+    summary: str
+    total_duration_weeks: int = Field(ge=0)  # 0 is valid for Filter policy (out-of-scope)
+    total_cost_usd: int = Field(ge=0)
+    confidence_pct: int = Field(ge=0, le=100)
+    phases: list[Phase]
+
+    @model_validator(mode="after")
+    def low_confidence_must_be_explicit(self) -> "EstimationResult":
+        """Fix-with-retry policy: confidence 1–29 without an explicit out-of-scope marker
+        is a contract violation — the model silently returned a low estimate without saying why.
+
+        confidence=0 is exempt: it means a full refusal (Filter policy) and the model
+        may express that in any wording, not necessarily starting with _OUT_OF_SCOPE_PREFIX.
+        """
+        if 0 < self.confidence_pct < 30 and not self.summary.startswith(_OUT_OF_SCOPE_PREFIX):
+            raise ValueError(
+                f"confidence_pct={self.confidence_pct} is below 30 but summary does not start "
+                f"with {_OUT_OF_SCOPE_PREFIX!r}. Either raise confidence or mark as out of scope."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def total_must_match_sum_of_phases(self) -> "EstimationResult":
+        sum_weeks = sum(p.duration_weeks for p in self.phases)
+        sum_cost = sum(p.cost_usd for p in self.phases)
+
+        if abs(sum_weeks - self.total_duration_weeks) > 1:
+            raise ValueError(
+                f"total_duration_weeks ({self.total_duration_weeks}) "
+                f"does not match sum of phases ({sum_weeks})"
+            )
+
+        if self.total_cost_usd > 0:
+            if abs(sum_cost - self.total_cost_usd) / self.total_cost_usd > 0.05:
+                raise ValueError(
+                    f"total_cost_usd ({self.total_cost_usd}) "
+                    f"does not match sum of phases ({sum_cost})"
+                )
+        elif sum_cost != 0:
+            raise ValueError(
+                f"total_cost_usd is 0 but phases sum to {sum_cost}"
+            )
+
+        return self
+
+
 class EstimationRequest(BaseModel):
     description: str = Field(min_length=20, max_length=2000)
     project_type: ProjectType
@@ -37,5 +95,7 @@ class EstimationRequest(BaseModel):
 
 
 class EstimationResponse(BaseModel):
-    text: str
+    result: EstimationResult
     prompt_version: str
+    warnings: list[str] = []
+    cached: bool = False

@@ -13,6 +13,7 @@ dependencies = [
     "streamlit>=1.35.0",
     "litellm>=1.40.0",
     "redis>=5.0.0",
+    "redisvl>=0.3.0",
     "numpy>=1.26.0",
     "structlog>=24.0.0",
     "sse-starlette>=3.4.4",

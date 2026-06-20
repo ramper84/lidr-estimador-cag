@@ -15,11 +15,16 @@ class Settings(BaseSettings):
     llm_timeout: int = 30  # seconds per attempt
     app_env: str = "development"
     log_level: str = "DEBUG"
+    # Guardrails
+    moderation_enabled: bool = True
+    injection_check_enabled: bool = True
+    pii_check_enabled: bool = True
+    min_confidence_threshold: int = 30
     # Cache
     cache_enabled: bool = True
     redis_url: str = "redis://localhost:6379"
     cache_ttl: int = 86400  # seconds — 24 h
-    semantic_threshold: float = 0.95
+    semantic_threshold: float = 0.92
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

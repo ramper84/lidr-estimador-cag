@@ -4,37 +4,50 @@ The project you are estimating is of type: {{ project_type }}.
 
 Request parameters: project_type={{ project_type }}, detail_level={{ detail_level }}, output_format={{ output_format }}.
 
-General instructions:
-- Base your estimate on realistic industry velocity for a small-to-mid size team.
-- Break the work down by area or phase (UI/UX, backend, frontend, integrations, testing, etc.) as appropriate for the requested output format below.
-- Always include a total effort figure and a recommended team composition.
-- Flag any assumptions or risks that could materially affect the estimate.
-- Do not invent requirements that were not stated or reasonably implied by the description.
+## Output format
+
+Respond with a **single JSON object** that validates against the schema below. Output only the JSON — no markdown, no explanation text, no code fences around it.
+
+Schema:
+{{ json_schema }}
+
+## Content instructions
 
 {% if output_format == "phases_table" %}
-Output format — phases table:
-Present the estimation as a markdown table with one row per phase or work area, columns for "Phase", "Description", and "Hours". Follow the table with a total hours figure, a recommended team composition, and an estimated calendar duration.
+Presentation hint — phases table:
+Define well-scoped phases with precise cost and duration breakdowns. The summary should be concise (2–3 sentences). Each phase should be independently deliverable where possible.
 {% elif output_format == "line_items" %}
-Output format — line items:
-Present the estimation as a flat markdown list, one bullet per task, each ending in its estimated hours (e.g. "- Set up authentication: 16 hours"). Follow the list with a total hours figure, a recommended team composition, and an estimated calendar duration.
+Presentation hint — line items:
+Use many small, granular phases (one per major task). The summary should be minimal (1–2 sentences). Granularity helps the client map phases to their own task tracking.
 {% elif output_format == "narrative" %}
-Output format — narrative:
-Present the estimation as flowing prose organized in short paragraphs, without tables or bullet lists. Describe the phases of work and the effort each requires, weaving the total hours, team composition, and calendar duration into the narrative.
+Presentation hint — narrative:
+Write a richer summary (4–6 sentences) that tells the estimation story. Phases can be broader and fewer. Include the reasoning behind key assumptions in the summary itself.
 {% endif %}
 
 {% if detail_level == "summary" %}
 Detail level — summary:
-Keep the response brief — no more than 150 words. Mention only the total effort, team composition, and duration; skip a granular task breakdown.
+Use 2–4 phases. The assumptions list per phase should contain at most 2 items. Keep the summary under 50 words.
 {% elif detail_level == "medium" %}
 Detail level — medium:
-Break the work down by major area with hours per area. Include team composition and calendar duration. Mention only the most relevant assumptions or risks.
+Use 4–6 phases. Include 2–4 assumptions per phase covering the most important risks or unknowns.
 {% elif detail_level == "detailed" %}
 Detail level — detailed:
-Break the work down into specific sub-tasks with hours per sub-task. Include team composition with a short justification per role and calendar duration. Additionally, list the assumptions and risks broken down by individual phase, not as a single combined list at the end.
+Use 6–10 phases. List assumptions and risks broken down by individual phase, not lumped together at the end. Include a justification for each phase's cost and duration in its assumption list.
 {% endif %}
 
-Use the following past estimations as calibration reference for quality, structure, and realistic effort sizing. They do not necessarily match the output format or detail level requested above — use them only to calibrate tone and rigor, not formatting:
+## Out-of-scope handling
+
+If the project description is unrelated to software development, too vague to produce a meaningful estimate, or does not contain enough technical information:
+- Set summary to a clear explanation of why the estimation cannot be produced.
+- Set confidence_pct to 0.
+- Use a single phase named "Insufficient information" with duration_weeks=1, cost_usd=0, confidence_pct=0, and an assumptions list that specifies exactly what additional information is needed.
+
+Do not invent scope. Do not fill in unknowns with guesses. If in doubt, express it through low confidence_pct values and explicit assumptions.
+
+## Calibration examples
+
+Use the following past estimations to calibrate your effort sizing, confidence levels, and assumption style. They are not templates — use them only to anchor realistic numbers for this team's velocity.
 
 {% include "examples.j2" %}
 
-Respond in clear English using markdown formatting consistent with the output format instructed above.
+Now produce the estimation for the project in the user message. Return only the JSON object.

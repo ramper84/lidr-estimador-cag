@@ -1,11 +1,12 @@
 import hashlib
+import json
 from functools import lru_cache
 from pathlib import Path
 
 import structlog
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from app.schemas import EstimationRequest
+from app.schemas import EstimationRequest, EstimationResult
 
 log = structlog.get_logger()
 
@@ -31,6 +32,7 @@ def render_estimation_prompt(request: EstimationRequest, version: str = "v1") ->
         "detail_level": request.detail_level.value,
         "output_format": request.output_format.value,
         "reference_projects": request.reference_projects,
+        "json_schema": json.dumps(EstimationResult.model_json_schema(), indent=2),
     }
     system = env.get_template("system.j2").render(**context)
     user = env.get_template("user.j2").render(**context)

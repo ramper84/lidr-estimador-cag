@@ -31,9 +31,12 @@ estimador-cag/
 │   │   ├── __init__.py
 │   │   ├── llm_service.py
 │   │   └── cache_service.py
-│   ├── context/
-│   │   ├── __init__.py
-│   │   └── examples.py
+│   ├── guardrails/
+│   │   ├── __init__.py   (check_input, GuardrailsError)
+│   │   ├── injection.py
+│   │   ├── pii.py
+│   │   ├── moderation.py
+│   │   └── output.py
 │   └── prompts/
 │       ├── __init__.py
 │       ├── loader.py
@@ -42,7 +45,9 @@ estimador-cag/
 │           └── v2/  (system.j2, user.j2, examples.j2)
 ├── tests/
 │   ├── fixtures/
-│   └── prompts/
+│   ├── guardrails/
+│   ├── prompts/
+│   └── schemas/
 ├── streamlit_app.py
 ├── Dockerfile
 ├── docker-compose.yml
@@ -54,7 +59,7 @@ estimador-cag/
 └── README.md
 ```
 
-**Note on structure:** responsibilities are separated from the start. `routers/` manages HTTP endpoints, `services/` contains business logic (LLM calls and caching), and `context/` stores the static data injected into the prompt. This is a deliberate architectural decision — not necessary to make it work, but necessary to make it scale.
+**Note on structure:** `routers/` manages HTTP endpoints, `services/` contains business logic (LLM calls and caching), `guardrails/` enforces input validation and output quality checks. The `context/` module was removed when static few-shot examples moved into `prompts/estimation/v1/examples.j2` during the Jinja2 template migration.
 
 ---
 
@@ -68,12 +73,12 @@ estimador-cag/
 - `litellm` — provider abstraction and automatic fallback routing
 - `streamlit` — form-based UI
 - `redis` — L1 exact match cache backend
-- `numpy` — cosine similarity for L2 semantic cache
+- `redisvl` — L2 semantic cache via Redis Stack vector search
 - `structlog` — structured logging (console in dev, JSON in prod)
 - `jinja2` — versioned prompt templates (`app/prompts/`)
 - `sse-starlette` — SSE streaming endpoint
 - `httpx` — Streamlit's HTTP client to the FastAPI service
-- `pytest` (dev) — template tests in `tests/prompts/`
+- `pytest` (dev) — template tests in `tests/prompts/`, guardrail tests, schema tests
 
 ---
 
@@ -83,7 +88,7 @@ estimador-cag/
 - `uv` installed as package manager
 - Active account on OpenAI Platform and/or Anthropic Console with available credits (configured in Session 01)
 - API key available as an environment variable
-- Redis (optional — required only for L1 exact match cache)
+- Redis Stack — required for both L1 (exact match) and L2 (semantic vector search); run via Docker with `redis/redis-stack-server:latest`
 
 ---
 
@@ -142,23 +147,31 @@ Typed form replaces chat, prompt moved to versioned Jinja2 templates, cache corr
 - **Template tests** (`tests/prompts/test_estimation_v1.py`) — 3 tests verifying the rendered output contains the description inside `## Project Description`, the `output_format` keyword only for the matching branch, and the detailed-only "per phase" assumptions instruction; pure template tests, no LLM calls, run in ~0.1s; `pytest` added as a dev dependency
 - **Dockerized deployment** — multi-stage `Dockerfile` (uv builder stage → slim `python:3.12-slim-bookworm` runtime, non-root user); `docker-compose.yml` with three services (`redis`, `api`, `streamlit`) sharing one built image; `REDIS_URL`/`API_BASE_URL` overridden to use Docker service-name DNS instead of `localhost`
 
+**Implemented between sessions (June 20, 2026):**
+
+- **Input guardrails** (`app/guardrails/`) — three checks run before every LLM call: prompt injection detection (regex, `injection.py`), PII detection (email / phone / IBAN / DNI-NIE patterns, `pii.py`), OpenAI Moderation API (`moderation.py`, fail-open); `check_input()` orchestrates all three and raises `GuardrailsError` on any failure; router returns `400 {"error": "input_blocked", "reasons": [...]}` to the client
+- **Output guardrails** (`app/guardrails/output.py`) — soft checks that return warnings without blocking: overall confidence below `MIN_CONFIDENCE_THRESHOLD`, any single phase below 20% confidence, PII patterns detected in the generated text
+- **Guardrail logging** — `guardrails_initialized` at startup (lists which checks are enabled); `guardrail_executed` / `guardrail_skipped` at debug level per check per request; `moderation_api_failed` warning if the OpenAI Moderation API is unreachable; `output_guardrails_passed` / `output_guardrails_warnings` per response
+- **Semantic cache migrated to Redis Stack** (`cache_service.py`) — replaced in-memory cosine similarity with `redisvl.extensions.cache.llm.SemanticCache` backed by Redis vector search; `build_bucket_key(request, version)` produces explicit `"v1:web_saas:detailed:phases_table"` bucket strings replacing the old SHA-256 hash of the system prompt; `_PassthroughVectorizer` subclass provides `dims=1536` for schema init without making any API calls; embeddings computed once per L1 miss and passed as pre-computed vectors to both `check(vector=...)` and `store(..., vector=...)` — no double-embedding on miss; `SemanticCache` initialized lazily on first use so app startup succeeds without Redis
+- **Cache write timing fixed** — `cache.set()` moved from inside `llm_service.estimate()` to the router, after `_parse_result()` and `output_guardrails.check()` — only validated, clean responses are ever stored
+- **`cached: bool` on `EstimationResponse`** — clients can now distinguish LLM responses from cache hits without parsing logs
+- **`semantic_threshold` default lowered** from `0.95` to `0.92` (cosine distance `0.08`) — aligns with the typical production range of 0.90–0.93 recommended for this type of estimator
+- **Redis Stack in Docker** — `docker-compose.yml` updated from `redis:alpine` to `redis/redis-stack-server:latest`; existing volumes written by Redis 8 (RDB format v14) must be removed before switching (`docker compose down -v`) because Redis Stack runs Redis 7.4.x which cannot read the newer RDB format
+- **`llm_service.py` simplified** — all cache logic removed; `estimate()` and `stream_estimate()` are now pure LLM-call functions; cache lifecycle owned entirely by the router
+
 ---
 
-## Questions for Live Session — June 16, 2026
+## Questions for Live Session — June 23, 2026
 
-1. **Multi-turn estimation** — each request is currently independent (LLM sees only one call). If the user asks follow-up questions ("can you reduce the estimate if we remove the mobile app?"), how should `render_estimation_prompt()` / `user.j2` be adapted to pass the full conversation history? What are the token-cost implications?
+1. **Semantic cache threshold calibration** — the current implementation bypasses the LLM on any hit above threshold. How should a log-only mode be implemented so the cache score is recorded but the LLM is always called? What metrics should drive the decision to lower the threshold from 0.92?
 
-2. **Measuring cache value** — `input_tokens=0` on cache hits means we lose the "would have spent X" signal. Should we log `tokens_saved` and `cost_saved_usd` from the original `CacheEntry` values?
+2. **`cached` field vs. trust** — the session text mentions that showing a user their result came from cache may affect perceived confidence. Should the Streamlit form display a visual indicator (e.g., "⚡ From cache") or hide it? What is the right UX default?
 
-3. **SSE thread pool exhaustion** — `_produce()` runs in the default `ThreadPoolExecutor` via `loop.run_in_executor(None, _produce)`. Under concurrent requests the pool is unbounded. Should we pass a bounded executor to `run_in_executor`, or cap workers at the FastAPI/uvicorn worker count?
+3. **Guardrail hardening** — current output guardrails are soft (return warnings, never block). At what confidence threshold should the router reject an LLM response entirely and retry, rather than return with a warning? What retry strategy avoids infinite loops on systematically vague inputs?
 
-4. **SSE client disconnect** — if Streamlit disconnects mid-stream (tab closed, network drop), the async generator receives `asyncio.CancelledError` but the producer thread running `stream_estimate` keeps going until the LLM finishes, wasting tokens and cost. How should we signal the producer thread to abort early?
+4. **Roadmap to RAG** — `reference_projects` is the first step toward per-request dynamic context. At what point (number of examples, context window pressure) does CAG break down and a retrieval step become necessary? What would the next migration look like?
 
-5. **Streamlit httpx timeout alignment** — `httpx.stream(..., timeout=120)` is hardcoded and disconnected from `LLM_TIMEOUT` and `LLM_NUM_RETRIES`. The correct upper bound is `LLM_TIMEOUT × (LLM_NUM_RETRIES + 1) × 2` (primary retries + fallback). Should this be derived from config automatically?
-
-6. **Prompt caching (provider-native)** — Anthropic and OpenAI both offer server-side prefix caching for repeated system prompts. Our rendered `system.j2` is large and identical for a given `(project_type, detail_level, output_format, prompt_version)` combination. Is it worth enabling, and how does it interact with our application-level cache?
-
-7. **Roadmap to RAG** — at what point (number of examples, context size) does CAG break down and a retrieval step become necessary? `reference_projects` is a first step toward per-request dynamic context — what would the next migration look like?
+5. **Provider-native prompt caching** — Anthropic and OpenAI both offer server-side prefix caching for repeated system prompts. Our rendered `system.j2` is large and identical for a given `(project_type, detail_level, output_format, prompt_version)` tuple. How does enabling it interact with our application-level cache?
 
 
 ## What Claude Should Do

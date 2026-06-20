@@ -1,3 +1,6 @@
+from contextlib import asynccontextmanager
+
+import structlog
 from fastapi import FastAPI
 
 from app.config import settings
@@ -6,7 +9,23 @@ from app.routers.estimations import router as estimations_router
 
 configure_logging()
 
+log = structlog.get_logger()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    log.info(
+        "guardrails_initialized",
+        injection_check=settings.injection_check_enabled,
+        pii_check=settings.pii_check_enabled,
+        moderation=settings.moderation_enabled,
+        min_confidence_threshold=settings.min_confidence_threshold,
+    )
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Estimador CAG",
     description=(
         "Software development estimator powered by LLMs using **CAG** "

@@ -1,22 +1,60 @@
 ### Example 1 — ShiftSwap: Internal Employee Shift-Swap Web App
 A web app for retail staff to post and trade shifts, with manager approval before a swap is final.
 
-- UI/UX: 20h
-- Backend (shift CRUD, swap requests, approval state machine): 45h
-- Notifications (email on swap request/approval): 10h
-- QA: 15h
-
-**Total: 90 hours. Team: 1 full-stack dev. Duration: 3 weeks.**
-**Confidence: 80%**
+{
+  "summary": "Straightforward internal tool. Risk is manager approval state machine edge cases.",
+  "total_duration_weeks": 3,
+  "total_cost_usd": 9000,
+  "confidence_pct": 80,
+  "phases": [
+    {
+      "name": "UI/UX",
+      "duration_weeks": 1,
+      "cost_usd": 2000,
+      "confidence_pct": 90,
+      "assumptions": ["Simple admin UI, no mobile app"]
+    },
+    {
+      "name": "Backend",
+      "duration_weeks": 1,
+      "cost_usd": 4500,
+      "confidence_pct": 80,
+      "assumptions": ["State machine: open → requested → approved/rejected", "No payroll integration in scope"]
+    },
+    {
+      "name": "Notifications & QA",
+      "duration_weeks": 1,
+      "cost_usd": 2500,
+      "confidence_pct": 75,
+      "assumptions": ["Email only — no SMS required"]
+    }
+  ]
+}
 
 ---
 
 ### Example 2 — DocuPing: Contract Expiry Reminder Tool
 An internal tool that ingests a spreadsheet of contracts and emails the legal team 30/60/90 days before expiry.
 
-- Backend (spreadsheet ingestion, scheduling, email sending): 35h
-- Admin UI (view/edit contract list): 15h
-- QA: 10h
-
-**Total: 60 hours. Team: 1 backend dev (part-time). Duration: 2 weeks.**
-**Confidence: 90%**
+{
+  "summary": "Small internal automation. No UI complexity — main risk is spreadsheet format variance across departments.",
+  "total_duration_weeks": 2,
+  "total_cost_usd": 6000,
+  "confidence_pct": 90,
+  "phases": [
+    {
+      "name": "Backend & scheduling",
+      "duration_weeks": 1,
+      "cost_usd": 3500,
+      "confidence_pct": 90,
+      "assumptions": ["CSV/XLSX ingestion, one standardized column format agreed upfront", "Cron-based scheduler, no real-time triggers"]
+    },
+    {
+      "name": "Admin UI & QA",
+      "duration_weeks": 1,
+      "cost_usd": 2500,
+      "confidence_pct": 88,
+      "assumptions": ["Read-only contract list view, edit via spreadsheet re-upload"]
+    }
+  ]
+}
