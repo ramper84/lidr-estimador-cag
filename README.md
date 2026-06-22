@@ -524,6 +524,107 @@ docker compose down      # stop and remove containers
 docker compose build     # rebuild the image after a dependency change
 ```
 
+## Conversational Sessions (Session 5)
+
+The stateless `/api/v1/estimate` endpoint remains unchanged. Sessions add a stateful, multi-turn layer on top.
+
+### How it works
+
+```
+POST /api/v1/sessions          → { "session_id": "uuid-v4" }
+
+POST /api/v1/sessions/{session_id}/estimate   (multipart/form-data)
+  Fields:
+    transcript    string  required  meeting transcript or project description
+    attachments   file[]  optional  PDF or DOCX documents
+    project_type  enum    optional  default: web_saas
+    detail_level  enum    optional  default: medium
+    output_format enum    optional  default: phases_table
+  Query:
+    prompt_version  string  optional  default: v1
+```
+
+On every turn the service:
+1. Extracts text from any attached files (Path B — local extraction, see below)
+2. Runs input guardrails on the enriched transcript
+3. Renders the system prompt from the current session context
+4. Prepends the sliding-window history to the messages array
+5. Calls the LLM with `[system, ...prior turns..., new user message]`
+6. Parses and validates the response
+7. Appends the completed turn to the session history
+
+The cache is intentionally **bypassed** for session-based estimates: the conversation history changes the effective context on every turn, so a transcript-level cache key would produce incorrect hits.
+
+Sessions are **in-process only** — they live in a Python dict for the lifetime of the server process. A restart clears all sessions. This is the right trade-off for Session 5: no infrastructure dependency while the conversational contract is still evolving.
+
+Window size is configured via `CONVERSATION_WINDOW_SIZE` (default 10 turns = up to 20 messages).
+
+### project_metadata injection
+
+After each turn the service extracts facts about the project and injects them into the system prompt so the model maintains consistency without re-reading the full conversation history.
+
+**What gets extracted and how:**
+
+| Field | Source | Method |
+|---|---|---|
+| `agreed_scope` | `EstimationResult.summary` | Direct copy — structured Pydantic field, no parsing needed |
+| `mentioned_technologies` | User transcript | Curated keyword list with word-boundary regex matching |
+| `project_name` | User transcript | Regex patterns: quoted names, "called/named X", "X platform/system/app" |
+| `assumed_team_size` | User transcript | Regex patterns: "N developers", "team of N", "N-person team" |
+
+**Merge policy:** `mentioned_technologies` accumulates across turns (union, deduped). `agreed_scope` always reflects the latest LLM summary. `project_name` and `assumed_team_size` are set-once — the first extraction wins and subsequent turns don't overwrite them.
+
+**Why heuristic over LLM extractor:**
+
+The most valuable field (`agreed_scope`) is already a structured Pydantic value — no extraction needed at all. For the rest, the patterns cover 90%+ of the tech vocabulary that appears in estimation transcripts. An LLM extractor would add one API round-trip per turn (latency + cost) plus a second prompt to version and maintain — too much complexity for "ambient consistency aid" accuracy requirements.
+
+The injected block only appears in the system prompt when there is content to show — the first turn of a session sees no metadata block at all.
+
+### Attachment extraction — Path B (local)
+
+Path B was chosen over Path A (provider Files API) for three reasons:
+
+| | Path A (Files API) | Path B (local extraction) |
+|---|---|---|
+| Provider coupling | Locks you to one provider's multimodal API | Works with any LiteLLM-routed model |
+| Pipeline fit | Special-cases the message format | Extracted text flows through existing Jinja2 + guardrails |
+| Future RAG | Opaque blob to the retrieval layer | Text is the natural input for chunking + embedding |
+
+**Supported formats:** PDF (pypdf), Word (python-docx).  
+**Unsupported types and extraction failures** are logged at warning level and skipped — they never block a request that has a valid transcript.
+
+The extracted text is appended to the transcript with a clear separator so the LLM can distinguish sources:
+
+```
+--- attachment: technical-spec.pdf ---
+
+<extracted text from the PDF>
+```
+
+### curl example
+
+```bash
+# 1. Create a session
+SESSION=$(curl -s -X POST http://localhost:8000/api/v1/sessions | jq -r .session_id)
+
+# 2. First turn — transcript only
+curl -X POST "http://localhost:8000/api/v1/sessions/$SESSION/estimate" \
+  -F "transcript=Client needs a multi-tenant SaaS invoicing tool with Stripe integration, PDF export, and a React frontend. Team of 3 developers." \
+  -F "project_type=web_saas" \
+  -F "detail_level=medium" \
+  -F "output_format=phases_table"
+
+# 3. Second turn — refine with a PDF attachment
+curl -X POST "http://localhost:8000/api/v1/sessions/$SESSION/estimate" \
+  -F "transcript=Here is the technical spec. Please update the estimate to include the auth module described in the document." \
+  -F "attachments=@technical-spec.pdf" \
+  -F "project_type=web_saas" \
+  -F "detail_level=detailed" \
+  -F "output_format=phases_table"
+```
+
+---
+
 ## Verification
 
 ### curl

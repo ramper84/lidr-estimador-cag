@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     injection_check_enabled: bool = True
     pii_check_enabled: bool = True
     min_confidence_threshold: int = 30
+    # Sessions
+    conversation_window_size: int = 6  # max turns kept per session (user+assistant pairs)
     # Cache
     cache_enabled: bool = True
     redis_url: str = "redis://localhost:6379"

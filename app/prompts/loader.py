@@ -6,7 +6,7 @@ from pathlib import Path
 import structlog
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from app.schemas import EstimationRequest, EstimationResult
+from app.schemas import EstimationRequest, EstimationResult, ProjectMetadata
 
 log = structlog.get_logger()
 
@@ -23,8 +23,17 @@ def _environment(version: str) -> Environment:
     )
 
 
-def render_estimation_prompt(request: EstimationRequest, version: str = "v1") -> tuple[str, str]:
-    """Render (system, user) prompts for the estimation task at the given template version."""
+def render_estimation_prompt(
+    request: EstimationRequest,
+    version: str = "v1",
+    metadata: ProjectMetadata | None = None,
+) -> tuple[str, str]:
+    """Render (system, user) prompts for the estimation task at the given template version.
+
+    When *metadata* is provided (session-based calls), the system prompt includes
+    a <project_metadata> block with the known project facts so the model can
+    maintain consistency across turns without re-reading the full history.
+    """
     env = _environment(version)
     context = {
         "description": request.description,
@@ -33,6 +42,7 @@ def render_estimation_prompt(request: EstimationRequest, version: str = "v1") ->
         "output_format": request.output_format.value,
         "reference_projects": request.reference_projects,
         "json_schema": json.dumps(EstimationResult.model_json_schema(), indent=2),
+        "project_metadata": metadata or ProjectMetadata(),
     }
     system = env.get_template("system.j2").render(**context)
     user = env.get_template("user.j2").render(**context)
@@ -44,6 +54,7 @@ def render_estimation_prompt(request: EstimationRequest, version: str = "v1") ->
         prompt_hash=prompt_hash,
         system_chars=len(system),
         user_chars=len(user),
+        has_metadata=metadata is not None and metadata.has_content(),
     )
 
     return system, user

@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---- runtime: slim image, no uv binary needed ----
 FROM python:3.12-slim-bookworm
 
-RUN groupadd -r app && useradd -r -g app app
+RUN groupadd -r app && useradd -r -g app -d /home/app -m app
 
 WORKDIR /app
 

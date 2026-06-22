@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from app.config import settings
 from app.logging_config import configure_logging
 from app.routers.estimations import router as estimations_router
+from app.routers.sessions import router as sessions_router
 
 configure_logging()
 
@@ -39,6 +40,7 @@ app = FastAPI(
     license_info={"name": "MIT"},
 )
 
+app.include_router(sessions_router)
 app.include_router(estimations_router)
 
 

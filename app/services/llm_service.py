@@ -81,6 +81,69 @@ def _safe_cost(response) -> float:
         return 0.0
 
 
+async def estimate_with_messages(messages: list[dict]) -> LLMResult:
+    """Call the LLM with a pre-built messages array.
+
+    Used by the session-based endpoint where the caller has already assembled
+    the full message chain (system prompt + prior turns + new user message).
+    Skips prompt rendering so the router owns that responsibility entirely.
+    """
+    turn_count = sum(1 for m in messages if m["role"] == "user")
+    log.info("llm_call_started", model=_PRIMARY_MODEL, turns=turn_count)
+    start = time.perf_counter()
+    try:
+        response = await _router.acompletion(
+            model="estimator",
+            messages=messages,
+            temperature=0.2,
+            max_tokens=settings.llm_max_tokens,
+        )
+    except Exception as e:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        log.error(
+            "llm_call_failed",
+            error_type=type(e).__name__,
+            error_msg=str(e),
+            latency_ms=latency_ms,
+        )
+        raise
+
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    model = response.model or "unknown"
+    provider = _provider_from_model(model)
+    cost = _safe_cost(response)
+    fallback_used = provider != _provider_from_model(_PRIMARY_MODEL)
+
+    if fallback_used:
+        log.warning(
+            "llm_fallback_used",
+            primary_model=_PRIMARY_MODEL,
+            fallback_model=model,
+            fallback_provider=provider,
+        )
+
+    log.info(
+        "llm_call_completed",
+        model=model,
+        provider=provider,
+        tokens_in=response.usage.prompt_tokens,
+        tokens_out=response.usage.completion_tokens,
+        cost_usd=cost,
+        latency_ms=latency_ms,
+    )
+
+    return LLMResult(
+        estimation=response.choices[0].message.content,
+        model=model,
+        provider=provider,
+        input_tokens=response.usage.prompt_tokens,
+        output_tokens=response.usage.completion_tokens,
+        estimated_cost_usd=cost,
+        latency_ms=latency_ms,
+        fallback_used=fallback_used,
+    )
+
+
 async def estimate(request: EstimationRequest, version: str = "v1") -> LLMResult:
     system, user = render_estimation_prompt(request, version=version)
     messages = [

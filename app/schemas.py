@@ -3,6 +3,31 @@ from enum import Enum
 from pydantic import BaseModel, Field, model_validator
 
 
+class ProjectMetadata(BaseModel):
+    """Known facts about a project, accumulated across session turns.
+
+    Injected into the system prompt on every turn so the LLM maintains
+    consistency without the caller re-stating facts that were already
+    established earlier in the conversation.
+
+    Fields accumulate (technologies merge across turns) rather than replace,
+    except for agreed_scope which always reflects the latest LLM summary.
+    """
+
+    project_name: str | None = None
+    assumed_team_size: int | None = None
+    mentioned_technologies: list[str] = Field(default_factory=list)
+    agreed_scope: str | None = None
+
+    def has_content(self) -> bool:
+        return bool(
+            self.project_name
+            or self.assumed_team_size
+            or self.mentioned_technologies
+            or self.agreed_scope
+        )
+
+
 class ProjectType(str, Enum):
     MOBILE_APP = "mobile_app"
     WEB_SAAS = "web_saas"
@@ -99,3 +124,8 @@ class EstimationResponse(BaseModel):
     prompt_version: str
     warnings: list[str] = []
     cached: bool = False
+    project_metadata: "ProjectMetadata | None" = None  # populated by session endpoints only
+
+
+class SessionCreatedResponse(BaseModel):
+    session_id: str

@@ -50,4 +50,24 @@ Use the following past estimations to calibrate your effort sizing, confidence l
 
 {% include "examples.j2" %}
 
+{% if project_metadata.has_content() %}
+## Established project context
+
+The following facts were extracted from earlier turns in this conversation.
+Apply them consistently — do not contradict them unless the user explicitly revises a detail.
+
+{% if project_metadata.project_name %}
+**Project name:** {{ project_metadata.project_name }}
+{% endif %}
+{% if project_metadata.assumed_team_size %}
+**Team size:** {{ project_metadata.assumed_team_size }} developer(s)
+{% endif %}
+{% if project_metadata.mentioned_technologies %}
+**Technologies mentioned:** {{ project_metadata.mentioned_technologies | join(', ') }}
+{% endif %}
+{% if project_metadata.agreed_scope %}
+**Agreed scope (from previous turn):** {{ project_metadata.agreed_scope }}
+{% endif %}
+{% endif %}
+
 Now produce the estimation for the project in the user message. Return only the JSON object.

@@ -52,4 +52,23 @@ These are real past deliveries. Use them to anchor your numbers.
 
 {% include "examples.j2" %}
 
+{% if project_metadata.has_content() %}
+## What we already know
+
+Facts locked in from prior turns. Keep them — only override if the client explicitly changes them.
+
+{% if project_metadata.project_name %}
+**Name:** {{ project_metadata.project_name }}
+{% endif %}
+{% if project_metadata.assumed_team_size %}
+**Team:** {{ project_metadata.assumed_team_size }} dev(s)
+{% endif %}
+{% if project_metadata.mentioned_technologies %}
+**Stack:** {{ project_metadata.mentioned_technologies | join(', ') }}
+{% endif %}
+{% if project_metadata.agreed_scope %}
+**Scope from last turn:** {{ project_metadata.agreed_scope }}
+{% endif %}
+{% endif %}
+
 Now estimate the project in the user message. Return only the JSON.
