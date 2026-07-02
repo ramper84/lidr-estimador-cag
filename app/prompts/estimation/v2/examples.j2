@@ -33,7 +33,70 @@ A web app for retail staff to post and trade shifts, with manager approval befor
 
 ---
 
-### Example 2 — DocuPing: Contract Expiry Reminder Tool
+### Example 2 — MediTrack: HIPAA-Compliant Patient Intake Portal
+Patient intake portal for a health network. HIPAA-compliant from day one, audit trail mandatory, EHR integration required. Team size not yet confirmed.
+
+{
+  "summary": "HIPAA portal with EHR integration — compliance gates in every phase. Team size unknown, estimated at 3–4 based on complexity. EHR API type not confirmed; budgeted as FHIR R4. Don't shrink this estimate because the brief is short — HIPAA compliance has a fixed cost floor regardless of how much the client tells you upfront.",
+  "total_duration_weeks": 22,
+  "total_cost_usd": 90000,
+  "confidence_pct": 74,
+  "phases": [
+    {
+      "name": "Discovery & Compliance Setup",
+      "duration_weeks": 2,
+      "cost_usd": 9000,
+      "confidence_pct": 85,
+      "assumptions": ["Team 3–4 devs assumed — not yet confirmed", "BAA must be signed before PHI touches any environment"]
+    },
+    {
+      "name": "Design",
+      "duration_weeks": 2,
+      "cost_usd": 10000,
+      "confidence_pct": 82,
+      "assumptions": ["WCAG 2.1 AA non-negotiable for patient screens", "One shared design system — per-department theming is out of scope"]
+    },
+    {
+      "name": "Backend, Auth & Encryption",
+      "duration_weeks": 4,
+      "cost_usd": 20000,
+      "confidence_pct": 80,
+      "assumptions": ["RBAC roles assumed: patient / nurse / physician / admin", "AES-256 at rest, TLS 1.3 in transit — built in from day one"]
+    },
+    {
+      "name": "EHR Integration",
+      "duration_weeks": 4,
+      "cost_usd": 22000,
+      "confidence_pct": 73,
+      "assumptions": ["EHR API assumed FHIR R4 — confirm with client; non-standard API adds cost", "Scope: read patient data, write intake results; anything beyond that is a change request"]
+    },
+    {
+      "name": "Audit Trail",
+      "duration_weeks": 2,
+      "cost_usd": 11000,
+      "confidence_pct": 80,
+      "assumptions": ["Immutable PHI access log, 7-year retention", "Archival storage TBD — minimal cost impact"]
+    },
+    {
+      "name": "Pen Test & Remediation",
+      "duration_weeks": 3,
+      "cost_usd": 11000,
+      "confidence_pct": 72,
+      "assumptions": ["One remediation cycle budgeted; a second is a change request", "Vendor TBD — client to select"]
+    },
+    {
+      "name": "UAT & Go-Live",
+      "duration_weeks": 5,
+      "cost_usd": 7000,
+      "confidence_pct": 82,
+      "assumptions": ["Clinical staff UAT required", "Compliance officer sign-off is the final gate"]
+    }
+  ]
+}
+
+---
+
+### Example 3 — DocuPing: Contract Expiry Reminder Tool
 An internal tool that ingests a spreadsheet of contracts and emails the legal team 30/60/90 days before expiry.
 
 {

@@ -81,23 +81,56 @@ def _safe_cost(response) -> float:
         return 0.0
 
 
-async def estimate_with_messages(messages: list[dict]) -> LLMResult:
+async def complete_messages(messages: list[dict], model: str | None = None) -> str:
+    """Minimal LLM call for internal tasks (compression, summarization).
+
+    Uses a direct litellm call — not the router — because compression is
+    best-effort: if it fails the summarizer keeps the previous summary rather
+    than crashing the request.
+    """
+    target = model or _PRIMARY_MODEL
+    response = await litellm.acompletion(
+        model=target,
+        messages=messages,
+        api_key=_api_key_for(target),
+        temperature=0.1,
+        max_tokens=1000,
+    )
+    return response.choices[0].message.content
+
+
+async def estimate_with_messages(
+    messages: list[dict], model_override: str | None = None
+) -> LLMResult:
     """Call the LLM with a pre-built messages array.
 
     Used by the session-based endpoint where the caller has already assembled
     the full message chain (system prompt + prior turns + new user message).
     Skips prompt rendering so the router owns that responsibility entirely.
+
+    When *model_override* is set the Router is bypassed and that specific model
+    is called directly — used for the confidence-based premium fallback.
     """
+    target = model_override or _PRIMARY_MODEL
     turn_count = sum(1 for m in messages if m["role"] == "user")
-    log.info("llm_call_started", model=_PRIMARY_MODEL, turns=turn_count)
+    log.info("llm_call_started", model=target, turns=turn_count, premium=bool(model_override))
     start = time.perf_counter()
     try:
-        response = await _router.acompletion(
-            model="estimator",
-            messages=messages,
-            temperature=0.2,
-            max_tokens=settings.llm_max_tokens,
-        )
+        if model_override:
+            response = await litellm.acompletion(
+                model=model_override,
+                messages=messages,
+                api_key=_api_key_for(model_override),
+                temperature=0.2,
+                max_tokens=settings.llm_max_tokens,
+            )
+        else:
+            response = await _router.acompletion(
+                model="estimator",
+                messages=messages,
+                temperature=0.2,
+                max_tokens=settings.llm_max_tokens,
+            )
     except Exception as e:
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
         log.error(
@@ -112,7 +145,7 @@ async def estimate_with_messages(messages: list[dict]) -> LLMResult:
     model = response.model or "unknown"
     provider = _provider_from_model(model)
     cost = _safe_cost(response)
-    fallback_used = provider != _provider_from_model(_PRIMARY_MODEL)
+    fallback_used = not model_override and provider != _provider_from_model(_PRIMARY_MODEL)
 
     if fallback_used:
         log.warning(
@@ -144,21 +177,33 @@ async def estimate_with_messages(messages: list[dict]) -> LLMResult:
     )
 
 
-async def estimate(request: EstimationRequest, version: str = "v1") -> LLMResult:
+async def estimate(
+    request: EstimationRequest, version: str = "v1", model_override: str | None = None
+) -> LLMResult:
     system, user = render_estimation_prompt(request, version=version)
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
-    log.info("llm_call_started", model=_PRIMARY_MODEL)
+    target = model_override or _PRIMARY_MODEL
+    log.info("llm_call_started", model=target, premium=bool(model_override))
     start = time.perf_counter()
     try:
-        response = await _router.acompletion(
-            model="estimator",
-            messages=messages,
-            temperature=0.2,
-            max_tokens=settings.llm_max_tokens,
-        )
+        if model_override:
+            response = await litellm.acompletion(
+                model=model_override,
+                messages=messages,
+                api_key=_api_key_for(model_override),
+                temperature=0.2,
+                max_tokens=settings.llm_max_tokens,
+            )
+        else:
+            response = await _router.acompletion(
+                model="estimator",
+                messages=messages,
+                temperature=0.2,
+                max_tokens=settings.llm_max_tokens,
+            )
     except Exception as e:
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
         log.error(
@@ -173,7 +218,7 @@ async def estimate(request: EstimationRequest, version: str = "v1") -> LLMResult
     model = response.model or "unknown"
     provider = _provider_from_model(model)
     cost = _safe_cost(response)
-    fallback_used = provider != _provider_from_model(_PRIMARY_MODEL)
+    fallback_used = not model_override and provider != _provider_from_model(_PRIMARY_MODEL)
 
     if fallback_used:
         log.warning(

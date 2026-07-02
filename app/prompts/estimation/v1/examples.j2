@@ -89,7 +89,70 @@ Project summary: A mobile app (iOS/Android) for individuals to track expenses ac
 
 ---
 
-### Example 3 — ApprovalFlow: Internal Marketing Campaign Approval Tool
+### Example 3 — MediTrack: HIPAA-Compliant Patient Intake Portal
+Project summary: Patient intake portal for a health network. HIPAA-compliant from day one, audit trail mandatory, integration with their EHR system. Team size still being discussed.
+
+{
+  "summary": "HIPAA-compliant patient portal with EHR integration and full audit trail. The compliance surface (BAA, encryption at rest and in transit, mandatory pen test) is a structural cost multiplier that applies to every phase. Team size is unknown — estimated at 3–4 based on scope; adjust if the client confirms otherwise.",
+  "total_duration_weeks": 24,
+  "total_cost_usd": 95000,
+  "confidence_pct": 74,
+  "phases": [
+    {
+      "name": "Discovery & Compliance Architecture",
+      "duration_weeks": 2,
+      "cost_usd": 10000,
+      "confidence_pct": 85,
+      "assumptions": ["Team size assumed 3–4 devs; not yet confirmed by client", "BAA with cloud provider must be executed before any PHI enters the environment"]
+    },
+    {
+      "name": "UI/UX Design",
+      "duration_weeks": 3,
+      "cost_usd": 12000,
+      "confidence_pct": 82,
+      "assumptions": ["WCAG 2.1 AA required for patient-facing screens", "Assumes a single shared design system; custom per-department theming would add scope"]
+    },
+    {
+      "name": "Core Backend & Auth",
+      "duration_weeks": 4,
+      "cost_usd": 18000,
+      "confidence_pct": 80,
+      "assumptions": ["RBAC: patient, nurse, physician, admin — exact roles TBD", "AES-256 at rest + TLS 1.3 in transit enforced from day one"]
+    },
+    {
+      "name": "EHR Integration",
+      "duration_weeks": 4,
+      "cost_usd": 20000,
+      "confidence_pct": 72,
+      "assumptions": ["EHR vendor API type not yet confirmed — assumed FHIR R4; non-FHIR adds cost", "Integration scope assumed: read patient demographics, write intake results; broader scope would increase estimate"]
+    },
+    {
+      "name": "Audit Trail & Compliance Controls",
+      "duration_weeks": 3,
+      "cost_usd": 15000,
+      "confidence_pct": 78,
+      "assumptions": ["Immutable PHI access log with 7-year retention per HIPAA minimum", "Archival storage destination TBD — on-prem vs. cloud affects cost slightly"]
+    },
+    {
+      "name": "Security Review & Pen Test",
+      "duration_weeks": 3,
+      "cost_usd": 12000,
+      "confidence_pct": 71,
+      "assumptions": ["Pen test vendor TBD; one remediation cycle budgeted — a second cycle is a change request", "Timeline assumes client selects vendor within 2 weeks of phase start"]
+    },
+    {
+      "name": "QA & Go-Live",
+      "duration_weeks": 5,
+      "cost_usd": 8000,
+      "confidence_pct": 80,
+      "assumptions": ["UAT with clinical staff required before cutover", "Compliance officer sign-off is the final go-live gate"]
+    }
+  ]
+}
+
+---
+
+### Example 4 — ApprovalFlow: Internal Marketing Campaign Approval Tool
 Project summary: An internal web tool for a marketing team to submit campaign assets for a multi-step approval workflow involving legal, brand, and finance reviewers, with audit trail and Slack notifications.
 
 {

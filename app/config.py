@@ -6,9 +6,9 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     api_base_url: str = "http://localhost:8000"
-    llm_provider: str = "openai"
-    llm_model: str = "gpt-4o-mini"
-    llm_fallback_model: str = "anthropic/claude-haiku-4-5-20251001"
+    llm_provider: str = "anthropic"
+    llm_model: str = "anthropic/claude-haiku-4-5-20251001"
+    llm_fallback_model: str = "gpt-4o-mini"
     llm_max_tokens: int = 4000
     llm_thinking_budget: int | None = None
     llm_num_retries: int = 2
@@ -22,6 +22,16 @@ class Settings(BaseSettings):
     min_confidence_threshold: int = 30
     # Sessions
     conversation_window_size: int = 6  # max turns kept per session (user+assistant pairs)
+    # Compression
+    compression_model: str = "gpt-4o-mini"
+    anchor_detection_mode: str = "heuristic"  # "heuristic" or "llm"
+    # Confidence-based premium fallback
+    # Each provider escalates within its own tier so the API key in use stays the same.
+    llm_premium_fallback_enabled: bool = False
+    llm_confidence_threshold: int = 70  # retry with premium model below this
+    llm_premium_model_anthropic: str = "claude-opus-4-8"
+    llm_premium_model_openai: str = "gpt-4o"
+    llm_premium_min_cost_usd: int = 20000  # skip premium for simple/cheap estimates
     # Cache
     cache_enabled: bool = True
     redis_url: str = "redis://localhost:6379"

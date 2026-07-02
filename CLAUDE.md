@@ -26,11 +26,21 @@ estimador-cag/
 │   ├── schemas.py
 │   ├── routers/
 │   │   ├── __init__.py
-│   │   └── estimations.py
+│   │   ├── _common.py        (shared _parse_result, _extract_json)
+│   │   ├── estimations.py
+│   │   └── sessions.py
 │   ├── services/
 │   │   ├── __init__.py
 │   │   ├── llm_service.py
-│   │   └── cache_service.py
+│   │   ├── cache_service.py
+│   │   ├── sessions.py       (ConversationHistory 3-bucket, SessionStore)
+│   │   ├── metadata_extractor.py
+│   │   ├── attachment_service.py
+│   │   └── compression/
+│   │       ├── __init__.py   (apply_compression, AnchorDetector, CompressionPolicy, CumulativeSummarizer)
+│   │       ├── anchors.py
+│   │       ├── policy.py
+│   │       └── summarizer.py
 │   ├── guardrails/
 │   │   ├── __init__.py   (check_input, GuardrailsError)
 │   │   ├── injection.py
@@ -40,9 +50,17 @@ estimador-cag/
 │   └── prompts/
 │       ├── __init__.py
 │       ├── loader.py
-│       └── estimation/
-│           ├── v1/  (system.j2, user.j2, examples.j2)
-│           └── v2/  (system.j2, user.j2, examples.j2)
+│       ├── estimation/
+│       │   ├── v1/  (system.j2, user.j2, examples.j2)
+│       │   └── v2/  (system.j2, user.j2, examples.j2)
+│       └── conversation_summary/
+│           └── v1/  (system.j2, user.j2)
+├── evals/
+│   ├── __init__.py
+│   ├── dataset.py        (GoldenCase, load_dataset)
+│   ├── metrics.py        (SchemaAdherenceMetric, CostBoundsMetric, ContentRecallMetric)
+│   ├── run.py            (CLI runner — in-process via TestClient or --http)
+│   └── golden_dataset.json  (16 golden cases)
 ├── tests/
 │   ├── fixtures/
 │   ├── guardrails/
@@ -59,7 +77,7 @@ estimador-cag/
 └── README.md
 ```
 
-**Note on structure:** `routers/` manages HTTP endpoints, `services/` contains business logic (LLM calls and caching), `guardrails/` enforces input validation and output quality checks. The `context/` module was removed when static few-shot examples moved into `prompts/estimation/v1/examples.j2` during the Jinja2 template migration.
+**Note on structure:** `routers/` manages HTTP endpoints; `routers/_common.py` holds shared parsing helpers used by both routers. `services/` contains business logic; `services/compression/` owns the 3-bucket history compression pipeline. `guardrails/` enforces input validation and output quality checks. `evals/` contains the golden eval suite (no LLM needed to score).
 
 ---
 
@@ -158,6 +176,20 @@ Typed form replaces chat, prompt moved to versioned Jinja2 templates, cache corr
 - **`semantic_threshold` default lowered** from `0.95` to `0.92` (cosine distance `0.08`) — aligns with the typical production range of 0.90–0.93 recommended for this type of estimator
 - **Redis Stack in Docker** — `docker-compose.yml` updated from `redis:alpine` to `redis/redis-stack-server:latest`; existing volumes written by Redis 8 (RDB format v14) must be removed before switching (`docker compose down -v`) because Redis Stack runs Redis 7.4.x which cannot read the newer RDB format
 - **`llm_service.py` simplified** — all cache logic removed; `estimate()` and `stream_estimate()` are now pure LLM-call functions; cache lifecycle owned entirely by the router
+
+### Session 5 — July 1, 2026 ✓
+Conversational sessions, hybrid history compression, golden eval suite, confidence-based premium fallback.
+
+- **Shared router helpers** (`app/routers/_common.py`) — `_extract_json` and `_parse_result` extracted from both routers into a single shared module; removed all unused imports and local duplicates
+- **Docker fix** — `useradd -r -g app app` replaced with `useradd -r -g app -d /home/app -m app`; system users have no home dir by default, which caused a `PermissionError` when Streamlit tried to write its config
+- **Hybrid-with-anchors conversation history** (`app/services/sessions.py`, `app/services/compression/`) — `ConversationHistory` now uses 3 buckets: `_turns` (sliding window), `anchors` (never-evicted high-signal turns), `summary` (cumulative LLM-generated text). `append()` is pure data; `CompressionPolicy` is the sole trimmer. `AnchorDetector` uses heuristic regex for NDA, frozen scope, budget locked, compliance frameworks, hard deadlines, contractual commitments. `CumulativeSummarizer` folds evicted non-anchor pairs into a rolling summary via `complete_messages()`; fails gracefully, keeping the previous summary on error. `apply_compression()` is the convenience wrapper called from the router after every turn
+- **Conversation summary prompt** (`app/prompts/conversation_summary/v1/`) — historian-role system prompt; preserves durable facts in max 12 sentences; third-person past tense; always English
+- **Project metadata injection** (`app/services/metadata_extractor.py`) — extracts `project_name`, `assumed_team_size`, `mentioned_technologies`, `agreed_scope` from each turn via regex; merged into session state and injected into the system prompt on every subsequent turn
+- **Attachment extraction** (`app/services/attachment_service.py`) — Path B local extraction (pypdf, python-docx); extracted text prepended to transcript; unsupported types silently skipped
+- **Golden eval suite** (`evals/`) — 16 cases adapted from the `ai-engineering` base repo (USD instead of EUR, no `expected_tier`); `GoldenCase` Pydantic model with loose constraint ranges; three deterministic metrics (`SchemaAdherenceMetric`, `CostBoundsMetric`, `ContentRecallMetric`) require no LLM to score; CLI runner supports `--limit`, `--http`, `--output`, `--dataset`; 2-second sleep between cases prevents rate-limit 502s on full-suite runs; result: **14/16 passing**
+- **High-cost calibration example** — `MediTrack` HIPAA patient portal ($95k v1, $90k v2) added to both `examples.j2` files; description intentionally matches the brevity of real transcripts with "Team size not yet confirmed" — teaches the model to estimate under uncertainty rather than refuse; all phase confidences ≥ 70%; phase sums validated to match declared totals exactly
+- **Confidence-based premium model fallback** — after parsing, if `confidence_pct < LLM_CONFIDENCE_THRESHOLD` (default 70) AND result is not out-of-scope AND `total_cost_usd >= LLM_PREMIUM_MIN_COST_USD` (default $20k), the request is retried with a provider-matched premium model (Anthropic → `claude-opus-4-8`, OpenAI → `gpt-4o`); **disabled by default** (`LLM_PREMIUM_FALLBACK_ENABLED=false`); fires within the same provider so API keys are never crossed; `premium_fallback_used: bool` and `premium_model_used: str | None` added to `EstimationResponse`; sidebar shows which model actually answered and a blue info box when premium fired
+- **Provider stack** — default primary changed to `anthropic/claude-haiku-4-5-20251001`, fallback to `gpt-4o-mini`; `LLM_MODEL` / `LLM_FALLBACK_MODEL` in `.env` override both; `.env.example` updated with all new settings and their documentation
 
 ---
 

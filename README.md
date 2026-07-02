@@ -60,34 +60,55 @@ Redis Stack is the only external dependency: it backs both L1 (hash key-value) a
 ```
 estimador-cag/
 ├── app/
-│   ├── main.py               # FastAPI app — wires routers, /health, configures logging
-│   ├── config.py             # Settings loaded from .env via pydantic-settings
-│   ├── logging_config.py     # Structlog setup — console (dev) / JSON (prod)
-│   ├── schemas.py             # EstimationRequest/Response, enums, ReferenceProject
+│   ├── main.py                    # FastAPI app — wires routers, /health, configures logging
+│   ├── config.py                  # Settings loaded from .env via pydantic-settings
+│   ├── logging_config.py          # Structlog setup — console (dev) / JSON (prod)
+│   ├── schemas.py                 # EstimationRequest/Response, enums, ReferenceProject
 │   ├── routers/
-│   │   └── estimations.py    # POST /api/v1/estimate and POST /api/v1/estimate/stream
+│   │   ├── _common.py             # Shared _parse_result, _extract_json
+│   │   ├── estimations.py         # POST /api/v1/estimate and /estimate/stream
+│   │   └── sessions.py            # POST /api/v1/sessions and /sessions/{id}/estimate
 │   ├── services/
-│   │   ├── llm_service.py    # LiteLLM Router, prompt rendering, cache integration
-│   │   └── cache_service.py  # ExactMatchCache (Redis), SemanticCache, MultiLevelCache
-│   ├── context/
-│   │   └── examples.py       # Static estimation examples injected into v1's prompt
+│   │   ├── llm_service.py         # LiteLLM Router + premium model override
+│   │   ├── cache_service.py       # ExactMatchCache (Redis), SemanticCache, MultiLevelCache
+│   │   ├── sessions.py            # ConversationHistory (3-bucket), SessionStore
+│   │   ├── metadata_extractor.py  # Regex extraction of project facts from transcripts
+│   │   ├── attachment_service.py  # PDF/DOCX text extraction (pypdf, python-docx)
+│   │   └── compression/
+│   │       ├── __init__.py        # apply_compression() convenience wrapper
+│   │       ├── anchors.py         # AnchorDetector — heuristic regex for high-signal turns
+│   │       ├── policy.py          # CompressionPolicy — evicts + routes to anchors or summarizer
+│   │       └── summarizer.py      # CumulativeSummarizer — rolling LLM summary of evicted turns
+│   ├── guardrails/
+│   │   ├── __init__.py            # check_input(), GuardrailsError
+│   │   ├── injection.py
+│   │   ├── pii.py
+│   │   ├── moderation.py
+│   │   └── output.py
 │   └── prompts/
-│       ├── loader.py          # render_estimation_prompt(request, version) -> (system, user)
-│       └── estimation/
-│           ├── v1/            # system.j2, user.j2, examples.j2
-│           └── v2/            # same filenames, different tone/examples
+│       ├── loader.py              # render_estimation_prompt() + render_conversation_summary_prompt()
+│       ├── estimation/
+│       │   ├── v1/                # system.j2, user.j2, examples.j2
+│       │   └── v2/                # same filenames, different tone/examples
+│       └── conversation_summary/
+│           └── v1/                # system.j2, user.j2 — historian-role compression prompt
+├── evals/
+│   ├── dataset.py                 # GoldenCase model, load_dataset()
+│   ├── metrics.py                 # SchemaAdherenceMetric, CostBoundsMetric, ContentRecallMetric
+│   ├── run.py                     # CLI runner — TestClient (default) or --http
+│   └── golden_dataset.json        # 16 golden cases (no LLM needed to score)
 ├── tests/
 │   ├── fixtures/
-│   │   └── transcriptions.py # Mock meeting transcripts for tests and local dev
+│   │   └── transcriptions.py      # Mock meeting transcripts for tests and local dev
 │   └── prompts/
 │       └── test_estimation_v1.py  # Template rendering tests, no LLM calls
-├── streamlit_app.py          # Form UI — run with: uv run streamlit run streamlit_app.py
-├── Dockerfile                 # Multi-stage uv build
-├── docker-compose.yml          # api + streamlit + redis services
+├── streamlit_app.py               # Conversational form UI
+├── Dockerfile                     # Multi-stage uv build
+├── docker-compose.yml             # api + streamlit + redis services
 ├── .dockerignore
-├── .env                      # Local secrets (not committed)
-├── .env.example              # Template for all env vars
-├── pyproject.toml            # Dependencies managed by uv
+├── .env                           # Local secrets (not committed)
+├── .env.example                   # Template for all env vars
+├── pyproject.toml                 # Dependencies managed by uv
 └── README.md
 ```
 
@@ -95,15 +116,19 @@ estimador-cag/
 
 | Layer | File | Responsibility |
 |---|---|---|
-| **API** | `routers/estimations.py` | HTTP contract — blocking JSON endpoint + SSE streaming endpoint, `?prompt_version=` query param |
-| **Form UI** | `streamlit_app.py` | Streamlit form — consumes SSE endpoint via httpx, sidebar with generation settings + last-result metrics |
-| **Schema** | `schemas.py` | Request/response contract — typed enums, optional `reference_projects` |
-| **Service** | `services/llm_service.py` | Pure LLM routing — delegates prompt rendering, no cache logic |
-| **Prompts** | `prompts/loader.py` | Versioned Jinja2 template rendering — `render_estimation_prompt(request, version)` |
+| **API (stateless)** | `routers/estimations.py` | HTTP contract — blocking JSON endpoint + SSE streaming endpoint, `?prompt_version=` query param |
+| **API (sessions)** | `routers/sessions.py` | Stateful multi-turn sessions — `POST /api/v1/sessions` + `/sessions/{id}/estimate` |
+| **Shared router helpers** | `routers/_common.py` | `_parse_result`, `_extract_json` — shared between both routers |
+| **Form UI** | `streamlit_app.py` | Streamlit conversational form — SSE streaming, sidebar metrics + premium badge |
+| **Schema** | `schemas.py` | Request/response contract — typed enums, optional `reference_projects`, `premium_fallback_used` |
+| **Service** | `services/llm_service.py` | Pure LLM routing — LiteLLM Router + `model_override` for premium calls |
+| **Sessions** | `services/sessions.py` | `ConversationHistory` (3-bucket: sliding window + anchors + summary), `SessionStore` |
+| **Compression** | `services/compression/` | History compression — `AnchorDetector`, `CompressionPolicy`, `CumulativeSummarizer` |
+| **Prompts** | `prompts/loader.py` | Versioned Jinja2 rendering — estimation + conversation summary prompts |
 | **Cache** | `services/cache_service.py` | L1 exact match (Redis) + L2 semantic (Redis Stack via redisvl), write only after guardrails |
 | **Guardrails** | `guardrails/` | Input checks (injection, PII, moderation) + output quality checks (confidence, PII) |
 | **Logging** | `logging_config.py` | Structured logging configuration (dev vs prod) |
-| **Config** | `config.py` | Environment settings — models, API keys, cache, timeouts |
+| **Config** | `config.py` | Environment settings — models, API keys, cache, timeouts, premium fallback |
 | **Entry point** | `main.py` | App bootstrap — mounts routers, exposes /health |
 
 ---
@@ -129,10 +154,26 @@ Router(
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `LLM_MODEL` | `gpt-4o-mini` | Primary model |
-| `LLM_FALLBACK_MODEL` | `anthropic/claude-haiku-4-5-20251001` | Fallback model |
+| `LLM_MODEL` | `anthropic/claude-haiku-4-5-20251001` | Primary model (Anthropic) |
+| `LLM_FALLBACK_MODEL` | `gpt-4o-mini` | Availability fallback (OpenAI) |
 
 The provider (and therefore which API key to use) is inferred from the model name — no `LLM_PROVIDER` mapping needed. Swap both vars to reverse primary/fallback.
+
+### Confidence-based premium fallback
+
+When the primary model returns a low-confidence estimate on a sufficiently complex project, the router can automatically re-run the request on a more capable model:
+
+| Condition | Value |
+|---|---|
+| `confidence_pct <` | `LLM_CONFIDENCE_THRESHOLD` (default 70) |
+| `total_cost_usd >=` | `LLM_PREMIUM_MIN_COST_USD` (default $20 000) |
+| Result is not | out-of-scope (confidence = 0 or summary starts with `"Out of scope:"`) |
+
+When all three conditions are met, the request is re-run with the **provider-matched** premium model — Anthropic path uses `LLM_PREMIUM_MODEL_ANTHROPIC` (`claude-opus-4-8`), OpenAI path uses `LLM_PREMIUM_MODEL_OPENAI` (`gpt-4o`). This avoids crossing API keys between providers.
+
+**Disabled by default** (`LLM_PREMIUM_FALLBACK_ENABLED=false`). Enable via env var when you need it — it roughly doubles the cost of a low-confidence response.
+
+The response includes `premium_fallback_used: bool` and `premium_model_used: str | None`. The Streamlit sidebar displays an info badge when the premium path fired.
 
 **Retry and timeout behaviour:**
 - `LLM_NUM_RETRIES` (default 2) — attempts on the primary before escalating to the fallback
@@ -447,12 +488,21 @@ Edit `.env`:
 # LLM — at least one API key is required (app fails at startup if both are empty)
 OPENAI_API_KEY=sk-...
 ANTHROPIC_API_KEY=sk-ant-...
-LLM_MODEL="gpt-4o-mini"                              # primary model
-LLM_FALLBACK_MODEL="anthropic/claude-haiku-4-5-20251001"  # fallback model
+
+# Provider stack: Anthropic primary, OpenAI as availability fallback
+LLM_MODEL="anthropic/claude-haiku-4-5-20251001"   # primary model
+LLM_FALLBACK_MODEL="gpt-4o-mini"                  # fallback on provider unavailability
 LLM_MAX_TOKENS=4000
-LLM_THINKING_BUDGET=                                 # int, reserved for extended-thinking models; part of the cache key
-LLM_NUM_RETRIES=2                                    # retries on primary before fallback
-LLM_TIMEOUT=30                                       # seconds per attempt
+LLM_THINKING_BUDGET=                              # int, reserved for extended-thinking models; part of the cache key
+LLM_NUM_RETRIES=2                                 # retries on primary before fallback
+LLM_TIMEOUT=30                                    # seconds per attempt
+
+# Confidence-based premium fallback (disabled by default)
+LLM_PREMIUM_FALLBACK_ENABLED=false
+LLM_CONFIDENCE_THRESHOLD=70
+LLM_PREMIUM_MODEL_ANTHROPIC="claude-opus-4-8"
+LLM_PREMIUM_MODEL_OPENAI="gpt-4o"
+LLM_PREMIUM_MIN_COST_USD=20000
 
 # App
 APP_ENV="development"           # "production" switches logs to JSON
@@ -622,6 +672,59 @@ curl -X POST "http://localhost:8000/api/v1/sessions/$SESSION/estimate" \
   -F "detail_level=detailed" \
   -F "output_format=phases_table"
 ```
+
+---
+
+## Evals
+
+`evals/` is a deterministic golden-dataset evaluation suite — no LLM judge, no model-graded rubrics. Each case has fixed inputs and numeric bounds; the runner scores against those bounds.
+
+### Golden dataset
+
+`evals/golden_dataset.json` — 16 hand-curated cases covering:
+
+- Standard project types (web SaaS, mobile, internal tool, data pipeline)
+- Compliance-heavy scenarios (HIPAA, GDPR, PCI-DSS)
+- Edge cases (vague input, adversarial/injection input, tight deadline)
+- High-cost complex projects (microservices migration, fintech neobank)
+
+Each case defines `cost_min_usd`, `cost_max_usd`, `duration_min_weeks`, `duration_max_weeks`, and a list of `expected_content` keywords.
+
+### Metrics
+
+| Metric | What it checks | Failure |
+|---|---|---|
+| `SchemaAdherenceMetric` | Response parses as a valid `EstimationResult` Pydantic model | Non-parseable JSON or missing required fields |
+| `CostBoundsMetric` | `total_cost_usd` and `total_duration_weeks` are within dataset bounds | Estimate outside the allowed range |
+| `ContentRecallMetric` | Each `expected_content` keyword appears in the response text | Key technology or constraint not mentioned |
+
+Out-of-scope cases (adversarial, vague) skip `ContentRecallMetric` — they just need to produce a zero-confidence / `"Out of scope:"` response.
+
+### Running the suite
+
+```bash
+# Default — uses TestClient (no server required, no rate limits)
+uv run python -m evals.run
+
+# Against a live HTTP server
+uv run python -m evals.run --http --base-url http://localhost:8000
+
+# Smoke test — first 6 cases only
+uv run python -m evals.run --subset smoke
+```
+
+Reports written to `report-full.json` (all 16 cases) and `report-smoke.json`. Console output shows per-case pass/fail with latency, confidence, and a `PREMIUM` flag if the premium fallback fired.
+
+### Current results
+
+**14 / 16 passing.** Two known failures:
+
+| Case | Failure | Root cause |
+|---|---|---|
+| `case-011-internal-tool-microservices` | `cost $32 000 outside [$40 000, $200 000]` | Missing calibration anchor for K8s/Terraform migration complexity |
+| `case-013-mobile-fintech` | `cost $53 000 outside [$80 000, $350 000]` | Missing calibration anchor for PCI-DSS + Marqeta + Plaid complexity |
+
+Both cases return `confidence_pct >= 70`, so the premium fallback would not help even if enabled — the model is confidently under-estimating. The fix is an additional high-cost calibration example in `examples.j2` for each domain.
 
 ---
 

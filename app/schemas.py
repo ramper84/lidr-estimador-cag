@@ -124,6 +124,8 @@ class EstimationResponse(BaseModel):
     prompt_version: str
     warnings: list[str] = []
     cached: bool = False
+    premium_fallback_used: bool = False
+    premium_model_used: str | None = None  # set when premium fallback fired
     project_metadata: "ProjectMetadata | None" = None  # populated by session endpoints only
 
 

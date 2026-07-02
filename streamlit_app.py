@@ -183,11 +183,20 @@ with st.sidebar:
     if lm := st.session_state.get("last_meta"):
         st.divider()
         st.subheader("Last Turn")
-        if lm.get("model"):
-            st.metric("Model", lm["model"])
-        col1, col2 = st.columns(2)
+        model_label = lm.get("model", settings.llm_model)
+        if lm.get("premium_fallback_used"):
+            model_label = settings.llm_premium_model
+        col_m, col_c = st.columns(2)
+        col_m.metric("Model", model_label)
+        if lm.get("confidence_pct") is not None:
+            col_c.metric("Confidence", f"{lm['confidence_pct']}%")
         if lm.get("latency_ms"):
-            col1.metric("Latency", f"{lm['latency_ms']:.0f} ms")
+            st.metric("Latency", f"{lm['latency_ms']:.0f} ms")
+        if lm.get("premium_fallback_used"):
+            st.info(
+                f"**Premium model used** — low confidence triggered upgrade "
+                f"to `{lm.get('premium_model_used', 'premium')}`."
+            )
         if lm.get("warnings"):
             st.warning(f"{len(lm['warnings'])} output warning(s)")
 
@@ -320,9 +329,12 @@ if submitted:
                 st.session_state.project_metadata = pm
 
             st.session_state.last_meta = {
-                "model": settings.llm_model,
+                "model": body.get("premium_model_used") or settings.llm_model,
                 "latency_ms": None,
                 "warnings": body.get("warnings", []),
+                "premium_fallback_used": body.get("premium_fallback_used", False),
+                "premium_model_used": body.get("premium_model_used"),
+                "confidence_pct": body.get("result", {}).get("confidence_pct"),
             }
 
             # Derive a display label for the conversation history

@@ -13,7 +13,6 @@ store using the same Session / ConversationHistory / ProjectMetadata interfaces.
 """
 
 import uuid
-from collections import deque
 from datetime import datetime, timezone
 
 from app.schemas import ProjectMetadata
@@ -22,25 +21,28 @@ MAX_TURNS = 6  # default sliding-window size; override via CONVERSATION_WINDOW_S
 
 
 class ConversationHistory:
-    """Sliding window over user/assistant message pairs.
+    """Hybrid-with-anchors conversation history.
 
-    Stores only user and assistant messages — the system prompt is excluded
-    because it is re-rendered on every turn from the current ProjectMetadata,
-    so it always reflects the latest known facts without being stale.
+    Three storage buckets:
+    - _turns:   sliding window of recent pairs (plain list; CompressionPolicy trims it)
+    - anchors:  turns flagged as durable commitments — never evicted
+    - summary:  cumulative free-text summary of older non-anchor turns already folded away
 
-    A "turn" is one (user message, assistant message) pair.  When the deque
-    reaches capacity, the oldest turn is evicted automatically (FIFO), while
-    the system prompt — injected fresh by to_messages_list() — is always first.
+    to_messages_list() composes them in order:
+        [system] + [summary_envelope?] + anchors + recent_window
 
-    Window size is configurable at construction time; defaults to MAX_TURNS.
+    append() is a pure data op — it never trims. CompressionPolicy is the sole
+    trimmer, called explicitly from the router after every turn.
     """
 
     def __init__(self, window_size: int = MAX_TURNS) -> None:
         self._window_size = window_size
-        self._turns: deque[tuple[dict, dict]] = deque(maxlen=window_size)
+        self._turns: list[tuple[dict, dict]] = []
+        self.anchors: list[tuple[dict, dict]] = []
+        self.summary: str = ""
 
-    def add_turn(self, user_content: str, assistant_content: str) -> None:
-        """Append a completed turn; oldest turn evicted automatically when full."""
+    def append(self, user_content: str, assistant_content: str) -> None:
+        """Pure data append — does NOT trim. CompressionPolicy owns eviction."""
         self._turns.append((
             {"role": "user", "content": user_content},
             {"role": "assistant", "content": assistant_content},
@@ -49,22 +51,36 @@ class ConversationHistory:
     def to_messages_list(self, system_content: str) -> list[dict]:
         """Return the full messages array ready for the LLM API.
 
-        Shape: [system, user, assistant, user, assistant, …]
+        Shape: [system] + [summary_envelope?] + anchors + recent_window
 
-        The system message is the caller's responsibility: it should be rendered
-        fresh from the current ProjectMetadata so that facts accumulated across
-        turns are always reflected in the context, regardless of which turn's
-        message they were first extracted from.
+        The summary envelope is a synthetic user message that the model sees as
+        prior context; it carries no assistant pair so it does not count as a turn.
         """
         messages: list[dict] = [{"role": "system", "content": system_content}]
+        if self.summary:
+            messages.append({
+                "role": "user",
+                "content": (
+                    "[Earlier conversation summary — "
+                    "the recent turns below are the live thread]\n"
+                    + self.summary
+                ),
+            })
+        for user_msg, assistant_msg in self.anchors:
+            messages.append(user_msg)
+            messages.append(assistant_msg)
         for user_msg, assistant_msg in self._turns:
             messages.append(user_msg)
             messages.append(assistant_msg)
         return messages
 
     @property
+    def window_size(self) -> int:
+        return self._window_size
+
+    @property
     def turn_count(self) -> int:
-        return len(self._turns)
+        return len(self._turns) + len(self.anchors)
 
 
 

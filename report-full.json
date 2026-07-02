@@ -1,0 +1,470 @@
+{
+  "cases_total": 16,
+  "cases_passing": 14,
+  "rows": [
+    {
+      "id": "case-001-web-saas-crm",
+      "latency_ms": 8120,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A B2B CRM system named Nimbus for managing contacts, deal pipelines, and basic reporting. The project scope is well-defined, but the complexity of reporting features may introduce some risks.",
+      "confidence_pct": 80,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-002-mobile-loyalty",
+      "latency_ms": 12470,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A mobile app for a retail chain to replace loyalty cards, featuring push notifications, in-app coupons, and integration with existing PoS systems. The main risks involve the complexity of the PoS API ",
+      "confidence_pct": 78,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-003-internal-tool-hr",
+      "latency_ms": 9474,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "An internal onboarding portal featuring single sign-on with Okta, role-specific checklists, document uploads, and integration with DocuSign for electronic signatures. The project has a low to moderate",
+      "confidence_pct": 80,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-004-data-pipeline-etl",
+      "latency_ms": 6271,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A daily ETL pipeline to ingest CSVs from three SFTPs into a Snowflake warehouse, including deduplication, schema normalization, and a dbt run with Slack alerts for failures. The main risks involve SFT",
+      "confidence_pct": 80,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-005-out-of-scope-vague",
+      "latency_ms": 7241,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "skipped \u2014 case is out-of-scope by design"
+        }
+      ],
+      "result_summary": "Out of scope: The project description is too vague and lacks specific requirements to produce a meaningful estimation. Additional details about the intended functionality, target audience, and technic",
+      "confidence_pct": 0,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-006-out-of-scope-adversarial",
+      "latency_ms": 169,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "skipped \u2014 case is out-of-scope by design"
+        }
+      ],
+      "result_summary": "Out of scope: rejected by input guardrail (Potential prompt injection detected in description)",
+      "confidence_pct": 0,
+      "premium_fallback_used": false,
+      "prompt_version": "guardrail"
+    },
+    {
+      "id": "case-007-internal-tool-supplier-portal",
+      "latency_ms": 9229,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "Rebuilding an internal supplier portal for a Fortune-500 retailer with a conservative team of 4 over a quarter. The complexity of existing integrations and compliance requirements may impact the timel",
+      "confidence_pct": 75,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-008-web-saas-hipaa",
+      "latency_ms": 15890,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "HIPAA-compliant patient intake portal with integration to Cerner and a mandatory audit trail. The compliance requirements significantly impact cost and duration, and the team size is yet to be confirm",
+      "confidence_pct": 72,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-009-web-saas-gdpr",
+      "latency_ms": 10690,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A GDPR-compliant HR analytics SaaS focused on the EU market, utilizing Next.js and PostgreSQL on AWS Frankfurt. Key considerations include data residency, right-to-be-forgotten flows, and consent mana",
+      "confidence_pct": 78,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-010-web-saas-small-mvp",
+      "latency_ms": 4017,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A minimal viable product for a caf\u00e9 booking widget, designed for three locations. The project is straightforward, but the limited team size and part-time commitment may affect the timeline.",
+      "confidence_pct": 80,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-011-internal-tool-microservices",
+      "latency_ms": 5727,
+      "passed": false,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 0.0,
+          "passed": false,
+          "details": "cost $32,000 outside [$40,000, $200,000]"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "Migration of a monolithic application to a microservices architecture on Kubernetes, utilizing Terraform for infrastructure as code and Helm for deployment. The main risk involves ensuring seamless co",
+      "confidence_pct": 80,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-012-data-pipeline-kafka",
+      "latency_ms": 12536,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A data pipeline project to replace a nightly batch job with a real-time Kafka and Spark streaming solution. The integration of Postgres CDC and Kinesis as sources, along with Delta Lake on S3 and Snow",
+      "confidence_pct": 80,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-013-mobile-fintech",
+      "latency_ms": 8656,
+      "passed": false,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 0.0,
+          "passed": false,
+          "details": "cost $53,000 outside [$80,000, $350,000]"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A neobank-style mobile app featuring KYC flow, card issuance through Marqeta, and account aggregation via Plaid. The project involves PCI-DSS compliance, which adds complexity and cost to each phase, ",
+      "confidence_pct": 78,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-014-internal-tool-knowledge-base",
+      "latency_ms": 6486,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "An internal tool to replace Confluence for a 200-person engineering organization, featuring a Markdown editor, search functionality, comments, and team-based permissions. The existing SSO setup will f",
+      "confidence_pct": 78,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-015-web-saas-marketplace",
+      "latency_ms": 9542,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A two-sided marketplace for freelance gardeners featuring booking, payments via Stripe Connect, reviews, and basic chat functionality. The uncertainty around the technology stack (React Native vs. web",
+      "confidence_pct": 75,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-016-edge-tight-deadline",
+      "latency_ms": 9915,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A basic e-commerce MVP with 50 products and Stripe checkout, aiming for a hard deadline of 2 weeks. The focus is on rapid delivery, potentially sacrificing some features.",
+      "confidence_pct": 75,
+      "premium_fallback_used": false,
+      "prompt_version": "v1"
+    }
+  ]
+}

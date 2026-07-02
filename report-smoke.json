@@ -1,0 +1,114 @@
+{
+  "cases_total": 4,
+  "cases_passing": 3,
+  "rows": [
+    {
+      "id": "case-001-web-saas-crm",
+      "latency_ms": 6838,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "Nimbus is a B2B CRM for sales teams, focusing on contact management, deal pipeline tracking, and basic reporting features. The main risks involve the complexity of the reporting requirements and poten",
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-002-mobile-loyalty",
+      "latency_ms": 7187,
+      "passed": false,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 0.0,
+          "passed": false,
+          "details": "cost $22,000 outside [$25,000, $120,000]"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A mobile app for a retail chain to replace loyalty cards, featuring push notifications and in-app coupons, with integration to an existing PoS API. The main risks involve the complexity of the PoS int",
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-003-internal-tool-hr",
+      "latency_ms": 4693,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "An internal employee onboarding portal featuring single sign-on with Okta, role-specific checklists, document uploads, and DocuSign API integration. The project is straightforward but requires careful",
+      "prompt_version": "v1"
+    },
+    {
+      "id": "case-004-data-pipeline-etl",
+      "latency_ms": 6587,
+      "passed": true,
+      "metrics": [
+        {
+          "name": "schema_adherence",
+          "score": 1.0,
+          "passed": true,
+          "details": "schema ok"
+        },
+        {
+          "name": "cost_bounds",
+          "score": 1.0,
+          "passed": true,
+          "details": "cost & duration within bounds"
+        },
+        {
+          "name": "content_recall",
+          "score": 1.0,
+          "passed": true,
+          "details": "expected content present"
+        }
+      ],
+      "result_summary": "A daily ETL pipeline to ingest CSV files from three SFTPs into a Snowflake warehouse, including deduplication, schema normalization, and a dbt run with Slack alerts for failures. The main risks involv",
+      "prompt_version": "v1"
+    }
+  ]
+}

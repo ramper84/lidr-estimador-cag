@@ -17,8 +17,10 @@ from app.schemas import (
     OutputFormat,
     ProjectType,
     SessionCreatedResponse,
+    _OUT_OF_SCOPE_PREFIX,
 )
 from app.services.attachment_service import extract_and_build_blocks
+from app.services.compression import apply_compression
 from app.services.llm_service import LLMResult, estimate_with_messages
 from app.services.metadata_extractor import update_metadata
 from app.services.sessions import create_session, get_session
@@ -177,11 +179,63 @@ async def session_estimate(
             detail=f"LLM returned invalid estimation JSON: {e}",
         )
 
+    # ── confidence-based premium fallback ─────────────────────────────────────
+    # Guardrail: only escalate when the result is a genuine (not vague/out-of-
+    # scope) estimate for a complex project. Out-of-scope and cheap projects
+    # would waste premium tokens without improving quality.
+    premium_fallback_used = False
+    raw_for_history = llm_result.estimation
+    _is_out_of_scope = (
+        parsed.confidence_pct == 0
+        or parsed.summary.startswith(_OUT_OF_SCOPE_PREFIX)
+    )
+    _is_complex = parsed.total_cost_usd >= settings.llm_premium_min_cost_usd
+    premium_model_used: str | None = None
+    if (
+        settings.llm_premium_fallback_enabled
+        and parsed.confidence_pct < settings.llm_confidence_threshold
+        and not _is_out_of_scope
+        and _is_complex
+    ):
+        # Escalate within the same provider that answered: Anthropic → opus, OpenAI → gpt-4o
+        _premium = (
+            settings.llm_premium_model_anthropic
+            if llm_result.provider == "anthropic"
+            else settings.llm_premium_model_openai
+        )
+        req_log.warning(
+            "confidence_fallback_triggered",
+            confidence_pct=parsed.confidence_pct,
+            threshold=settings.llm_confidence_threshold,
+            premium_model=_premium,
+            estimated_cost_usd=parsed.total_cost_usd,
+        )
+        try:
+            premium_result = await estimate_with_messages(messages, model_override=_premium)
+            parsed = _parse_result(premium_result.estimation)
+            raw_for_history = premium_result.estimation
+            premium_fallback_used = True
+            premium_model_used = _premium
+        except Exception as e:
+            req_log.warning("confidence_fallback_failed", error=str(e))
+    elif parsed.confidence_pct < settings.llm_confidence_threshold:
+        req_log.debug(
+            "confidence_fallback_skipped",
+            reason="out_of_scope" if _is_out_of_scope else "low_cost",
+            confidence_pct=parsed.confidence_pct,
+            estimated_cost_usd=parsed.total_cost_usd,
+        )
+
     warnings = output_guardrails.check(parsed, prompt_request)
 
     # ── update session state ──────────────────────────────────────────────────
     update_metadata(session.metadata, user_content, parsed)
-    session.history.add_turn(user_content, llm_result.estimation)
+    session.history.append(user_content, raw_for_history)
+    await apply_compression(
+        session.history,
+        compression_model=settings.compression_model,
+        anchor_detection_mode=settings.anchor_detection_mode,
+    )
     session.touch()
 
     req_log.debug(
@@ -208,5 +262,7 @@ async def session_estimate(
         prompt_version=prompt_version,
         warnings=warnings,
         cached=False,
+        premium_fallback_used=premium_fallback_used,
+        premium_model_used=premium_model_used,
         project_metadata=session.metadata,
     )

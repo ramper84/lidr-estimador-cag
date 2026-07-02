@@ -11,12 +11,23 @@ from app.schemas import EstimationRequest, EstimationResult, ProjectMetadata
 log = structlog.get_logger()
 
 _PROMPTS_DIR = Path(__file__).parent / "estimation"
+_SUMMARY_DIR = Path(__file__).parent / "conversation_summary"
 
 
 @lru_cache
 def _environment(version: str) -> Environment:
     return Environment(
         loader=FileSystemLoader(_PROMPTS_DIR / version),
+        undefined=StrictUndefined,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+
+
+@lru_cache
+def _summary_environment(version: str) -> Environment:
+    return Environment(
+        loader=FileSystemLoader(_SUMMARY_DIR / version),
         undefined=StrictUndefined,
         trim_blocks=True,
         lstrip_blocks=True,
@@ -57,4 +68,20 @@ def render_estimation_prompt(
         has_metadata=metadata is not None and metadata.has_content(),
     )
 
+    return system, user
+
+
+def render_conversation_summary_prompt(
+    previous_summary: str,
+    evicted_messages: list[dict],
+    version: str = "v1",
+) -> tuple[str, str]:
+    """Render (system, user) prompts for the cumulative compression summarizer."""
+    env = _summary_environment(version)
+    context = {
+        "previous_summary": previous_summary,
+        "evicted_messages": evicted_messages,
+    }
+    system = env.get_template("system.j2").render(**context)
+    user = env.get_template("user.j2").render(**context)
     return system, user

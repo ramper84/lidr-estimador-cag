@@ -1,0 +1,13 @@
+{% if previous_summary %}
+Previous summary:
+{{ previous_summary }}
+{% else %}
+(no previous summary — this is the first compression pass)
+{% endif %}
+
+Conversation turns to fold in:
+{% for msg in evicted_messages %}
+[{{ msg.role }}]: {{ msg.content }}
+{% endfor %}
+
+Produce an updated cumulative summary integrating the above turns.
