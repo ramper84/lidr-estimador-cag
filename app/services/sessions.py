@@ -96,6 +96,10 @@ class Session:
         self.metadata = ProjectMetadata()
         self.created_at: datetime = datetime.now(timezone.utc)
         self.updated_at: datetime = self.created_at
+        # Monotonic turn counter. history.turn_count is a live buffer size
+        # (bounded by window_size once compression starts evicting), so it
+        # plateaus after the window fills — this counter never does.
+        self.total_turns_seen: int = 0
 
     def touch(self) -> None:
         self.updated_at = datetime.now(timezone.utc)

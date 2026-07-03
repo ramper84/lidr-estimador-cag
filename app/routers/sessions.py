@@ -17,6 +17,8 @@ from app.schemas import (
     OutputFormat,
     ProjectType,
     SessionCreatedResponse,
+    SessionInfoResponse,
+    TurnObservation,
     _OUT_OF_SCOPE_PREFIX,
 )
 from app.services.attachment_service import extract_and_build_blocks
@@ -185,6 +187,7 @@ async def session_estimate(
     # would waste premium tokens without improving quality.
     premium_fallback_used = False
     raw_for_history = llm_result.estimation
+    final_llm_result = llm_result
     _is_out_of_scope = (
         parsed.confidence_pct == 0
         or parsed.summary.startswith(_OUT_OF_SCOPE_PREFIX)
@@ -216,6 +219,7 @@ async def session_estimate(
             raw_for_history = premium_result.estimation
             premium_fallback_used = True
             premium_model_used = _premium
+            final_llm_result = premium_result
         except Exception as e:
             req_log.warning("confidence_fallback_failed", error=str(e))
     elif parsed.confidence_pct < settings.llm_confidence_threshold:
@@ -231,12 +235,38 @@ async def session_estimate(
     # ── update session state ──────────────────────────────────────────────────
     update_metadata(session.metadata, user_content, parsed)
     session.history.append(user_content, raw_for_history)
+    session.total_turns_seen += 1
+    # turn_count is a live buffer size, bounded by the window — it plateaus
+    # once compression starts evicting. total_turns_seen is a plain counter
+    # that never resets, so it keeps reflecting the true turn number.
+    turn_index = session.total_turns_seen
     await apply_compression(
         session.history,
         compression_model=settings.compression_model,
         anchor_detection_mode=settings.anchor_detection_mode,
     )
     session.touch()
+
+    # ── unified per-turn observation (Session 6 stress exercise) ─────────────
+    # One aggregated event instead of five scattered log lines — trivial to
+    # turn into a CSV row without reconciling timestamps across events.
+    observation = TurnObservation(
+        turn_index=turn_index,
+        session_id=session.session_id,
+        enriched_transcript_chars=len(user_content),
+        attachments_total_chars=len(attachment_blocks),
+        messages_in_window=2 * session.history.turn_count
+        + (1 if session.history.summary else 0),
+        anchors_count=len(session.history.anchors),
+        summary_chars=len(session.history.summary or ""),
+        tokens_in=final_llm_result.input_tokens,
+        tokens_out=final_llm_result.output_tokens,
+        cost_usd=final_llm_result.estimated_cost_usd,
+        latency_ms=final_llm_result.latency_ms,
+        cache_hit_kind="none",
+        last_resolved_tier=None,
+    )
+    req_log.info("turn_observed", **observation.model_dump())
 
     req_log.debug(
         "session_metadata_updated",
@@ -265,4 +295,30 @@ async def session_estimate(
         premium_fallback_used=premium_fallback_used,
         premium_model_used=premium_model_used,
         project_metadata=session.metadata,
+        observation=observation,
+    )
+
+
+@router.get("/sessions/{session_id}", response_model=SessionInfoResponse)
+async def session_info(session_id: str) -> SessionInfoResponse:
+    """Debug snapshot of a session's current state.
+
+    Added for the Session 6 stress exercise: the stress runner GETs this
+    after every turn to check whether facts introduced earlier in the
+    conversation still survive in project metadata (MemoryDriftMetric).
+    """
+    session = get_session(session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session '{session_id}' not found. It may have expired or the service restarted.",
+        )
+    return SessionInfoResponse(
+        session_id=session.session_id,
+        message_count=2 * session.history.turn_count
+        + (1 if session.history.summary else 0),
+        max_turns=session.history.window_size,
+        metadata=session.metadata,
+        anchors_count=len(session.history.anchors),
+        summary_chars=len(session.history.summary or ""),
     )

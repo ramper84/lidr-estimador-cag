@@ -119,6 +119,35 @@ class EstimationRequest(BaseModel):
     reference_projects: list[ReferenceProject] | None = None
 
 
+class TurnObservation(BaseModel):
+    """Unified per-turn telemetry for the conversational estimation endpoint.
+
+    Session 6 (stress exercise): consolidates what used to be five scattered
+    log lines (cache_hit, llm_call_completed, history_compressed,
+    summarizer_completed, session_estimation_received) into a single event,
+    so a CSV can be built from one pass without reconciling timestamps.
+
+    ``cache_hit_kind`` is always "none" — the conversational endpoint bypasses
+    both caches by design (see session_estimate() docstring). ``last_resolved_tier``
+    is always None — this repo never implemented a dynamic audience-tier
+    resolver; the field is kept for parity with the exercise's schema.
+    """
+
+    turn_index: int = Field(ge=1)
+    session_id: str
+    enriched_transcript_chars: int = Field(ge=0)
+    attachments_total_chars: int = Field(ge=0)
+    messages_in_window: int = Field(ge=0)
+    anchors_count: int = Field(ge=0)
+    summary_chars: int = Field(ge=0)
+    tokens_in: int = Field(ge=0)
+    tokens_out: int = Field(ge=0)
+    cost_usd: float = Field(ge=0)
+    latency_ms: float = Field(ge=0)
+    cache_hit_kind: str = "none"
+    last_resolved_tier: str | None = None
+
+
 class EstimationResponse(BaseModel):
     result: EstimationResult
     prompt_version: str
@@ -127,7 +156,21 @@ class EstimationResponse(BaseModel):
     premium_fallback_used: bool = False
     premium_model_used: str | None = None  # set when premium fallback fired
     project_metadata: "ProjectMetadata | None" = None  # populated by session endpoints only
+    observation: TurnObservation | None = None  # populated by session endpoints only
 
 
 class SessionCreatedResponse(BaseModel):
     session_id: str
+
+
+class SessionInfoResponse(BaseModel):
+    """Debug snapshot of a session's state, used by the stress eval runner
+    (MemoryDriftMetric) to check whether facts introduced in earlier turns
+    still survive in project metadata / anchors / summary."""
+
+    session_id: str
+    message_count: int
+    max_turns: int
+    metadata: ProjectMetadata
+    anchors_count: int
+    summary_chars: int

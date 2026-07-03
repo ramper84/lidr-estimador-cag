@@ -96,12 +96,21 @@ estimador-cag/
 │   ├── dataset.py                 # GoldenCase model, load_dataset()
 │   ├── metrics.py                 # SchemaAdherenceMetric, CostBoundsMetric, ContentRecallMetric
 │   ├── run.py                     # CLI runner — TestClient (default) or --http
-│   └── golden_dataset.json        # 16 golden cases (no LLM needed to score)
+│   ├── golden_dataset.json        # 16 golden cases (no LLM needed to score)
+│   └── stress/                    # Session 6 — multi-turn / large-attachment stress suite
+│       ├── scenarios.py           # growing / pivot / contradiction, 20 turns each
+│       ├── metrics.py             # LatencyBudgetMetric, CostBudgetMetric, MemoryDriftMetric
+│       ├── run.py                 # CLI runner → evals/stress/results.csv
+│       ├── REPORT.md              # Findings from a real run against gpt-4o-mini
+│       ├── results.csv
+│       └── fixtures/
+│           └── build_pdfs.py      # Synthetic PDF generator (reportlab), output not committed
 ├── tests/
 │   ├── fixtures/
 │   │   └── transcriptions.py      # Mock meeting transcripts for tests and local dev
-│   └── prompts/
-│       └── test_estimation_v1.py  # Template rendering tests, no LLM calls
+│   ├── prompts/
+│   │   └── test_estimation_v1.py  # Template rendering tests, no LLM calls
+│   └── test_stress_metrics.py     # Unit tests for the Session 6 stress metrics
 ├── streamlit_app.py               # Conversational form UI
 ├── Dockerfile                     # Multi-stage uv build
 ├── docker-compose.yml             # api + streamlit + redis services
@@ -725,6 +734,83 @@ Reports written to `report-full.json` (all 16 cases) and `report-smoke.json`. Co
 | `case-013-mobile-fintech` | `cost $53 000 outside [$80 000, $350 000]` | Missing calibration anchor for PCI-DSS + Marqeta + Plaid complexity |
 
 Both cases return `confidence_pct >= 70`, so the premium fallback would not help even if enabled — the model is confidently under-estimating. The fix is an additional high-cost calibration example in `examples.j2` for each domain.
+
+---
+
+## Stress Testing (Session 6)
+
+`evals/stress/` is a separate suite from the golden eval — it doesn't score correctness, it measures **where the conversational CAG starts to degrade** under multi-turn and large-attachment load. It requires real LLM calls (there's no way to stress-measure latency/cost/context limits against a mock) and is not run in CI.
+
+### What it measures
+
+Every turn of `POST /api/v1/sessions/{id}/estimate` now emits a single `turn_observed` structured log event and returns the same data as `EstimationResponse.observation`:
+
+```json
+{
+  "turn_index": 7,
+  "session_id": "...",
+  "enriched_transcript_chars": 63,
+  "attachments_total_chars": 0,
+  "messages_in_window": 13,
+  "anchors_count": 0,
+  "summary_chars": 49,
+  "tokens_in": 500,
+  "tokens_out": 200,
+  "cost_usd": 0.001,
+  "latency_ms": 900.0,
+  "cache_hit_kind": "none",
+  "last_resolved_tier": null
+}
+```
+
+`cache_hit_kind` is always `"none"` (the session endpoint bypasses cache by design) and `last_resolved_tier` is always `null` (this repo has no dynamic tier/audience resolver). A companion debug endpoint, `GET /api/v1/sessions/{session_id}`, returns a session snapshot (`message_count`, `max_turns`, `metadata`, `anchors_count`, `summary_chars`) used to check whether a fact introduced early in a conversation survived later turns.
+
+### Scenarios
+
+Three 20-turn synthetic conversations in `evals/stress/scenarios.py`, each targeting a distinct degradation mode:
+
+| Scenario | What it stresses |
+|---|---|
+| `growing` | Requirements accrete turn by turn — does the turn-1 project name survive sliding-window eviction? |
+| `pivot` | Turn 5 swaps the tech stack — does `mentioned_technologies` accrete both values, or silently drop the old one? |
+| `contradiction` | Turn 3 states one budget, turn 8 states another — which figure survives in the metadata/summary? |
+
+Each turn declares a `fact_introduced` + `fact_field`; `MemoryDriftMetric` checks later turns' session snapshots for it.
+
+### Attachment sizes
+
+`evals/stress/fixtures/build_pdfs.py` generates synthetic PDFs at 5/20/50/100 KB via `reportlab` (a dev dependency; run `uv run python -m evals.stress.fixtures.build_pdfs` to regenerate — output isn't committed). 0 KB means no attachment.
+
+### Metrics
+
+`evals/stress/metrics.py` — deterministic, no embeddings or LLM-as-judge:
+
+| Metric | Checks |
+|---|---|
+| `LatencyBudgetMetric(budget_ms)` | `latency_ms <= budget_ms` for a single turn |
+| `CostBudgetMetric(budget_usd)` | `cost_usd <= budget_usd` for a single turn |
+| `MemoryDriftMetric(fact, fact_field)` | Case-insensitive substring match against the session snapshot |
+
+### Running it
+
+```bash
+uv run python -m evals.stress.run \
+    --http http://localhost:8000 \
+    --scenarios growing,pivot,contradiction \
+    --attachment-sizes 0,20,100 \
+    --repeats 1 \
+    --output evals/stress/results.csv
+```
+
+Real LLM calls, real cost — think through `--scenarios`/`--attachment-sizes`/`--repeats` before running the full default grid. Writes one CSV row per turn; the runner doesn't generate a report, that's a manual step reading the CSV.
+
+### Findings
+
+Full findings with tables and curves are in [`evals/stress/REPORT.md`](evals/stress/REPORT.md). Headline results from a real run (121 rows, $0.63 on `gpt-4o-mini`):
+
+- **Memory never drifted** — 100% fact-tracker recall in every successful turn. `anchors_count` was `0` throughout the entire dataset: the heuristic anchor detector never fired on any of the three scenarios' business-requirement language, so `ProjectMetadata` re-injection and the cumulative summarizer carried all the retention.
+- **The real breakage is infrastructure, not memory.** `app/services/attachment_service.py` has no `MAX_ATTACHMENT_CHARS` cap, and the runner resends the attachment on every turn (per the exercise's own design). A 100 KB attachment (≈81k tokens) overflows `gpt-4o-mini`'s 128k context window deterministically at turn 2. A 20 KB attachment doesn't overflow, but the sliding window retains full resent copies across all surviving turns, so cost climbs ~6-9× and latency eventually trips the 30s timeout by turn 16.
+- **A collateral finding**: OpenAI's shared 200k-tokens/minute rate limit, exhausted by the large-attachment sessions, made an unrelated small-attachment scenario fail on its own first turn — a reminder that in a shared-account deployment, one expensive scenario can starve another running seconds later.
 
 ---
 

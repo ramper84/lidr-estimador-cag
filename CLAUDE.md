@@ -60,12 +60,22 @@ estimador-cag/
 │   ├── dataset.py        (GoldenCase, load_dataset)
 │   ├── metrics.py        (SchemaAdherenceMetric, CostBoundsMetric, ContentRecallMetric)
 │   ├── run.py            (CLI runner — in-process via TestClient or --http)
-│   └── golden_dataset.json  (16 golden cases)
+│   ├── golden_dataset.json  (16 golden cases)
+│   └── stress/            (Session 6 — multi-turn / large-attachment stress suite)
+│       ├── scenarios.py   (growing, pivot, contradiction — 20 turns each)
+│       ├── metrics.py     (LatencyBudgetMetric, CostBudgetMetric, MemoryDriftMetric)
+│       ├── run.py         (CLI runner → evals/stress/results.csv)
+│       ├── REPORT.md      (findings from a real run)
+│       ├── results.csv
+│       └── fixtures/
+│           └── build_pdfs.py  (synthetic PDF generator, not committed output)
 ├── tests/
 │   ├── fixtures/
 │   ├── guardrails/
 │   ├── prompts/
-│   └── schemas/
+│   ├── schemas/
+│   ├── sessions/
+│   └── test_stress_metrics.py
 ├── streamlit_app.py
 ├── Dockerfile
 ├── docker-compose.yml
@@ -77,7 +87,7 @@ estimador-cag/
 └── README.md
 ```
 
-**Note on structure:** `routers/` manages HTTP endpoints; `routers/_common.py` holds shared parsing helpers used by both routers. `services/` contains business logic; `services/compression/` owns the 3-bucket history compression pipeline. `guardrails/` enforces input validation and output quality checks. `evals/` contains the golden eval suite (no LLM needed to score).
+**Note on structure:** `routers/` manages HTTP endpoints; `routers/_common.py` holds shared parsing helpers used by both routers. `services/` contains business logic; `services/compression/` owns the 3-bucket history compression pipeline. `guardrails/` enforces input validation and output quality checks. `evals/` contains the golden eval suite (no LLM needed to score); `evals/stress/` (Session 6) contains a separate multi-turn/large-attachment stress suite that requires real LLM calls to produce data.
 
 ---
 
@@ -97,6 +107,7 @@ estimador-cag/
 - `sse-starlette` — SSE streaming endpoint
 - `httpx` — Streamlit's HTTP client to the FastAPI service
 - `pytest` (dev) — template tests in `tests/prompts/`, guardrail tests, schema tests
+- `reportlab` (dev) — synthetic PDF fixtures for `evals/stress/`
 
 ---
 
@@ -190,6 +201,18 @@ Conversational sessions, hybrid history compression, golden eval suite, confiden
 - **High-cost calibration example** — `MediTrack` HIPAA patient portal ($95k v1, $90k v2) added to both `examples.j2` files; description intentionally matches the brevity of real transcripts with "Team size not yet confirmed" — teaches the model to estimate under uncertainty rather than refuse; all phase confidences ≥ 70%; phase sums validated to match declared totals exactly
 - **Confidence-based premium model fallback** — after parsing, if `confidence_pct < LLM_CONFIDENCE_THRESHOLD` (default 70) AND result is not out-of-scope AND `total_cost_usd >= LLM_PREMIUM_MIN_COST_USD` (default $20k), the request is retried with a provider-matched premium model (Anthropic → `claude-opus-4-8`, OpenAI → `gpt-4o`); **disabled by default** (`LLM_PREMIUM_FALLBACK_ENABLED=false`); fires within the same provider so API keys are never crossed; `premium_fallback_used: bool` and `premium_model_used: str | None` added to `EstimationResponse`; sidebar shows which model actually answered and a blue info box when premium fired
 - **Provider stack** — default primary changed to `anthropic/claude-haiku-4-5-20251001`, fallback to `gpt-4o-mini`; `LLM_MODEL` / `LLM_FALLBACK_MODEL` in `.env` override both; `.env.example` updated with all new settings and their documentation
+
+### Session 6 — July 2, 2026 ✓
+Stress-testing suite for the conversational CAG — measures where it breaks under multi-turn and large-attachment load. A measurement exercise, not an optimization pass: no compression/window/prompt tuning was applied in response to the findings below.
+
+- **`turn_observed` event + `EstimationResponse.observation`** (`app/routers/sessions.py::session_estimate()`) — consolidates what used to be five scattered log lines into one structured event per turn (`turn_index`, `session_id`, `enriched_transcript_chars`, `attachments_total_chars`, `messages_in_window`, `anchors_count`, `summary_chars`, `tokens_in`, `tokens_out`, `cost_usd`, `latency_ms`, `cache_hit_kind`, `last_resolved_tier`), attached to the JSON response so the stress runner never has to parse logs. `cache_hit_kind` is always `"none"` (session endpoint bypasses cache by design) and `last_resolved_tier` is always `null` — this repo has no dynamic tier/audience resolver or Actor-Critic-Boss pipeline (never built in prior sessions; confirmed against the `ai-engineering` base repo before adapting the exercise brief)
+- **Bug fix: `Session.total_turns_seen`** (`app/services/sessions.py`) — `ConversationHistory.turn_count` is a live, window-bounded buffer size, not a monotonic counter; it plateaus once the sliding window fills regardless of whether it's sampled before or after compression. `turn_index` was silently stuck at `window_size + 1` past the first eviction until this fix. Found via a mocked-LLM smoke test of the new runner, not from production traffic
+- **`GET /api/v1/sessions/{session_id}`** (new endpoint, `app/routers/sessions.py`) — debug snapshot (`message_count`, `max_turns`, `metadata`, `anchors_count`, `summary_chars`) used by `MemoryDriftMetric` to check whether facts introduced early in a conversation survive later turns
+- **`evals/stress/scenarios.py`** — three 20-turn synthetic scenarios, each targeting a distinct degradation mode: `growing` (requirements accrete, tests whether the turn-1 project name survives sliding-window eviction), `pivot` (turn 5 swaps the tech stack, tests whether `mentioned_technologies` accretes both values or silently drops the old one), `contradiction` (turn 3 states one budget, turn 8 states another, tests which figure survives)
+- **`evals/stress/fixtures/build_pdfs.py`** — generates synthetic PDFs at 5/20/50/100 KB via `reportlab` (added as a dev dependency); not committed, regenerated on demand
+- **`evals/stress/metrics.py`** — `LatencyBudgetMetric`, `CostBudgetMetric`, `MemoryDriftMetric` (case-insensitive substring match against the session snapshot, no embeddings/LLM-judge); reuses `evals.metrics.MetricResult`; unit tests in `tests/test_stress_metrics.py`
+- **`evals/stress/run.py`** — CLI runner (`--scenarios`, `--attachment-sizes`, `--repeats`, `--http`/in-process), mirrors `evals/run.py`'s dual-transport pattern; writes one CSV row per turn
+- **Real run findings** (`evals/stress/REPORT.md`, `evals/stress/results.csv` — 121 rows, $0.63 spent on `gpt-4o-mini`): memory never drifted (100% fact-tracker recall in every successful turn; `anchors_count` was `0` throughout, meaning `ProjectMetadata` re-injection and the cumulative summarizer carried all the retention, not the heuristic anchor detector). The real breakage is infrastructure: **`app/services/attachment_service.py` has no `MAX_ATTACHMENT_CHARS` cap**, and the runner resends attachments every turn (per the exercise's own guided design), so a 100 KB attachment overflows gpt-4o-mini's 128k context window deterministically at turn 2, and a 20 KB attachment — which doesn't overflow — still makes cost and latency climb turn-over-turn (~6-9× turn-1 cost by turn 20) because the sliding window retains full resent copies of the attachment for every surviving turn. A collateral finding: OpenAI's shared 200k-tokens/minute rate limit, exhausted by the large-attachment sessions, caused an unrelated small-attachment scenario to fail on its own first turn — required a backfill re-run
 
 ---
 
