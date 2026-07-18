@@ -1,9 +1,11 @@
 """
 Integration tests for the conversational session endpoints.
 
-These tests mock estimate_with_messages so they run without API keys or
-network access, but exercise the real FastAPI routing, guardrail, session
-store, history window, metadata extractor, and attachment extraction layers.
+These tests mock estimate_with_messages (main estimation call) and
+complete_messages (the metadata extractor's second LLM call) so they run
+without API keys or network access, but exercise the real FastAPI routing,
+guardrail, session store, history window, metadata extractor, and attachment
+extraction layers.
 """
 
 import io
@@ -58,6 +60,14 @@ _ESTIMATION_JSON = json.dumps({
 })
 
 
+_EMPTY_METADATA_JSON = json.dumps({
+    "project_name": None,
+    "assumed_team_size": None,
+    "mentioned_technologies": [],
+    "agreed_scope": None,
+})
+
+
 def _llm_result(text: str = _ESTIMATION_JSON) -> LLMResult:
     return LLMResult(
         estimation=text,
@@ -81,25 +91,41 @@ async def client():
 
 @pytest.fixture
 def mock_llm():
-    """Patch estimate_with_messages to return a fixed valid estimation."""
+    """Patch estimate_with_messages and the metadata extractor's LLM call.
+
+    complete_messages defaults to returning empty metadata (all null) —
+    tests that care about extracted content override it locally.
+    """
     with patch(
         "app.routers.sessions.estimate_with_messages",
         new_callable=AsyncMock,
         return_value=_llm_result(),
-    ) as m:
+    ) as m, patch(
+        "app.services.metadata_extractor.complete_messages",
+        new_callable=AsyncMock,
+        return_value=_EMPTY_METADATA_JSON,
+    ):
         yield m
 
 
 @pytest.fixture
 def capture_llm():
-    """Patch estimate_with_messages; expose captured messages arrays per call."""
+    """Patch estimate_with_messages; expose captured messages arrays per call.
+
+    Also patches the metadata extractor's LLM call (empty metadata) so these
+    tests stay hermetic — they don't assert on project_metadata content.
+    """
     captured: list[list[dict]] = []
 
     async def _fake(messages: list[dict]) -> LLMResult:
         captured.append([dict(m) for m in messages])  # snapshot
         return _llm_result()
 
-    with patch("app.routers.sessions.estimate_with_messages", side_effect=_fake):
+    with patch("app.routers.sessions.estimate_with_messages", side_effect=_fake), patch(
+        "app.services.metadata_extractor.complete_messages",
+        new_callable=AsyncMock,
+        return_value=_EMPTY_METADATA_JSON,
+    ):
         yield captured
 
 
@@ -139,54 +165,76 @@ def _make_docx(text: str) -> bytes:
 # ── test 1: project_metadata accumulates across turns ────────────────────────
 
 async def test_project_metadata_accumulates_across_turns(client, mock_llm):
-    """Turn 1 mentions React + PostgreSQL; turn 2 adds AWS.
+    """Turn 1 mentions React + PostgreSQL; turn 2 adds AWS + Redis but stays
+    silent on project_name/team_size.
 
-    After each turn the response must carry the updated project_metadata.
-    Technologies accumulate: no previously-seen tech is lost when a new
-    turn mentions different ones.
+    Simulates the metadata extractor's two calls directly (it's an LLM call,
+    not deterministic regex) to verify the wiring: merge_with is applied,
+    technologies accumulate, and scalars extracted as null on turn 2 don't
+    clobber the values turn 1 already established.
     """
     sid = await _new_session(client)
 
-    body1 = await _estimate(
-        client, sid,
-        "We are building a platform called TalentBoard with a React frontend "
-        "and PostgreSQL database. Team of 2 developers.",
-    )
-    pm1 = body1.get("project_metadata") or {}
-    techs1 = pm1.get("mentioned_technologies", [])
+    turn1_metadata = json.dumps({
+        "project_name": "TalentBoard",
+        "assumed_team_size": 2,
+        "mentioned_technologies": ["React", "PostgreSQL"],
+        "agreed_scope": "Build TalentBoard, a web platform with a React frontend and PostgreSQL database.",
+    })
+    turn2_metadata = json.dumps({
+        "project_name": None,
+        "assumed_team_size": None,
+        "mentioned_technologies": ["AWS", "Redis"],
+        "agreed_scope": "Build TalentBoard, hosted on AWS S3 with Redis caching.",
+    })
 
-    assert "react" in techs1, f"expected 'react' after turn 1, got {techs1}"
-    assert "postgresql" in techs1, f"expected 'postgresql' after turn 1, got {techs1}"
+    with patch(
+        "app.services.metadata_extractor.complete_messages",
+        new_callable=AsyncMock,
+        side_effect=[turn1_metadata, turn2_metadata],
+    ):
+        body1 = await _estimate(
+            client, sid,
+            "We are building a platform called TalentBoard with a React frontend "
+            "and PostgreSQL database. Team of 2 developers.",
+        )
+        pm1 = body1.get("project_metadata") or {}
+        techs1 = {t.lower() for t in pm1.get("mentioned_technologies", [])}
 
-    # Team size and project name extracted from turn 1
-    assert pm1.get("assumed_team_size") == 2, (
-        f"expected team_size=2, got {pm1.get('assumed_team_size')}"
-    )
-    assert pm1.get("project_name") == "TalentBoard", (
-        f"expected 'TalentBoard', got {pm1.get('project_name')}"
-    )
+        assert "react" in techs1, f"expected 'react' after turn 1, got {techs1}"
+        assert "postgresql" in techs1, f"expected 'postgresql' after turn 1, got {techs1}"
 
-    body2 = await _estimate(
-        client, sid,
-        "We will also host the service on AWS S3 and use Redis for caching.",
-    )
-    pm2 = body2.get("project_metadata") or {}
-    techs2 = pm2.get("mentioned_technologies", [])
+        # Team size and project name extracted from turn 1
+        assert pm1.get("assumed_team_size") == 2, (
+            f"expected team_size=2, got {pm1.get('assumed_team_size')}"
+        )
+        assert pm1.get("project_name") == "TalentBoard", (
+            f"expected 'TalentBoard', got {pm1.get('project_name')}"
+        )
 
-    # New techs from turn 2 must appear
-    assert "aws" in techs2, f"expected 'aws' after turn 2, got {techs2}"
-    assert "redis" in techs2, f"expected 'redis' after turn 2, got {techs2}"
+        body2 = await _estimate(
+            client, sid,
+            "We will also host the service on AWS S3 and use Redis for caching.",
+        )
+        pm2 = body2.get("project_metadata") or {}
+        techs2 = {t.lower() for t in pm2.get("mentioned_technologies", [])}
 
-    # Techs from turn 1 must be preserved (merge, not replace)
-    assert "react" in techs2, f"'react' lost after turn 2, got {techs2}"
-    assert "postgresql" in techs2, f"'postgresql' lost after turn 2, got {techs2}"
+        # New techs from turn 2 must appear
+        assert "aws" in techs2, f"expected 'aws' after turn 2, got {techs2}"
+        assert "redis" in techs2, f"expected 'redis' after turn 2, got {techs2}"
 
-    # Set-once fields are not overwritten by turn 2
-    assert pm2.get("project_name") == "TalentBoard", "project_name changed unexpectedly"
-    assert pm2.get("assumed_team_size") == 2, "assumed_team_size changed unexpectedly"
+        # Techs from turn 1 must be preserved (merge, not replace)
+        assert "react" in techs2, f"'react' lost after turn 2, got {techs2}"
+        assert "postgresql" in techs2, f"'postgresql' lost after turn 2, got {techs2}"
 
-    # agreed_scope is always the latest LLM summary
-    assert pm2.get("agreed_scope") is not None, "agreed_scope should be set after turn 2"
+        # Turn 2 extracted null for these — prior values must survive (merge_with)
+        assert pm2.get("project_name") == "TalentBoard", "project_name lost on null turn"
+        assert pm2.get("assumed_team_size") == 2, "assumed_team_size lost on null turn"
+
+        # agreed_scope is always the latest non-null extraction
+        assert pm2.get("agreed_scope") == (
+            "Build TalentBoard, hosted on AWS S3 with Redis caching."
+        )
 
 
 # ── test 2: attachment content reaches the LLM ───────────────────────────────

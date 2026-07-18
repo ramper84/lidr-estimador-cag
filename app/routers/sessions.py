@@ -233,7 +233,7 @@ async def session_estimate(
     warnings = output_guardrails.check(parsed, prompt_request)
 
     # ── update session state ──────────────────────────────────────────────────
-    update_metadata(session.metadata, user_content, parsed)
+    session.metadata = await update_metadata(session.metadata, user_content, parsed)
     session.history.append(user_content, raw_for_history)
     session.total_turns_seen += 1
     # turn_count is a live buffer size, bounded by the window — it plateaus

@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     # Compression
     compression_model: str = "gpt-4o-mini"
     anchor_detection_mode: str = "heuristic"  # "heuristic" or "llm"
+    # Metadata extraction — small model, best-effort per-turn fact extraction
+    metadata_extractor_model: str = "gpt-4o-mini"
     # Confidence-based premium fallback
     # Each provider escalates within its own tier so the API key in use stays the same.
     llm_premium_fallback_enabled: bool = False

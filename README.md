@@ -72,7 +72,7 @@ estimador-cag/
 │   │   ├── llm_service.py         # LiteLLM Router + premium model override
 │   │   ├── cache_service.py       # ExactMatchCache (Redis), SemanticCache, MultiLevelCache
 │   │   ├── sessions.py            # ConversationHistory (3-bucket), SessionStore
-│   │   ├── metadata_extractor.py  # Regex extraction of project facts from transcripts
+│   │   ├── metadata_extractor.py  # LLM-based extraction of project facts (2nd call per turn)
 │   │   ├── attachment_service.py  # PDF/DOCX text extraction (pypdf, python-docx)
 │   │   └── compression/
 │   │       ├── __init__.py        # apply_compression() convenience wrapper
@@ -85,13 +85,25 @@ estimador-cag/
 │   │   ├── pii.py
 │   │   ├── moderation.py
 │   │   └── output.py
+│   ├── embedding_pipeline/        # Session 7 — chunk + embed historical budgets
+│   │   ├── schemas.py             # Budget/BudgetComponent/ClientMetadata, Chunk/EmbeddedChunk
+│   │   ├── chunker.py             # JSONStructuralChunker — one component = one chunk
+│   │   ├── embedder.py            # OpenAIEmbedder — batched text-embedding-3-small
+│   │   ├── router.py              # POST /embeddings/ingest
+│   │   └── SANITY_CHECK.md        # 3-pair cosine similarity validation, real API results
 │   └── prompts/
-│       ├── loader.py              # render_estimation_prompt() + render_conversation_summary_prompt()
+│       ├── loader.py              # render_estimation_prompt() + render_conversation_summary_prompt() + render_metadata_extraction_prompt()
 │       ├── estimation/
 │       │   ├── v1/                # system.j2, user.j2, examples.j2
 │       │   └── v2/                # same filenames, different tone/examples
-│       └── conversation_summary/
-│           └── v1/                # system.j2, user.j2 — historian-role compression prompt
+│       ├── conversation_summary/
+│       │   └── v1/                # system.j2, user.j2 — historian-role compression prompt
+│       └── metadata_extraction/
+│           └── v1/                # system.j2, user.j2 — per-turn project-facts extractor
+├── scripts/
+│   └── compare.py                 # CLI — cosine similarity between two texts (Session 7)
+├── data/
+│   └── budgets_sample.json        # 15 historical budgets — embedding_pipeline fixture
 ├── evals/
 │   ├── dataset.py                 # GoldenCase model, load_dataset()
 │   ├── metrics.py                 # SchemaAdherenceMetric, CostBoundsMetric, ContentRecallMetric
@@ -136,6 +148,8 @@ estimador-cag/
 | **Prompts** | `prompts/loader.py` | Versioned Jinja2 rendering — estimation + conversation summary prompts |
 | **Cache** | `services/cache_service.py` | L1 exact match (Redis) + L2 semantic (Redis Stack via redisvl), write only after guardrails |
 | **Guardrails** | `guardrails/` | Input checks (injection, PII, moderation) + output quality checks (confidence, PII) |
+| **Embedding pipeline** | `embedding_pipeline/` | Structural chunker + OpenAI embedder — `POST /embeddings/ingest`, no persistence yet |
+| **Metadata extraction** | `services/metadata_extractor.py` | Second LLM call per session turn — refines `ProjectMetadata` via scalar overwrite + tech union |
 | **Logging** | `logging_config.py` | Structured logging configuration (dev vs prod) |
 | **Config** | `config.py` | Environment settings — models, API keys, cache, timeouts, premium fallback |
 | **Entry point** | `main.py` | App bootstrap — mounts routers, exposes /health |
@@ -622,20 +636,11 @@ Window size is configured via `CONVERSATION_WINDOW_SIZE` (default 10 turns = up 
 
 After each turn the service extracts facts about the project and injects them into the system prompt so the model maintains consistency without re-reading the full conversation history.
 
-**What gets extracted and how:**
+**Extraction is a second LLM call**, not regex. `services/metadata_extractor.py::update_metadata()` calls `complete_messages()` (the same best-effort primitive the compression summarizer uses) with a dedicated versioned prompt (`prompts/metadata_extraction/v1/`), passing the latest transcript, the assistant's estimation, and the metadata accumulated so far. The model returns a *partial* `ProjectMetadata` — nulls mean "unchanged this turn."
 
-| Field | Source | Method |
-|---|---|---|
-| `agreed_scope` | `EstimationResult.summary` | Direct copy — structured Pydantic field, no parsing needed |
-| `mentioned_technologies` | User transcript | Curated keyword list with word-boundary regex matching |
-| `project_name` | User transcript | Regex patterns: quoted names, "called/named X", "X platform/system/app" |
-| `assumed_team_size` | User transcript | Regex patterns: "N developers", "team of N", "N-person team" |
+**Merge policy** (`ProjectMetadata.merge_with()`): `project_name`, `assumed_team_size`, and `agreed_scope` are **scalar overwrite-if-non-null** — the extractor is re-prompted every turn and is allowed to correct a value it got wrong earlier, or update it as the conversation clarifies. `mentioned_technologies` stays list-union (case-insensitive dedup) — technologies only ever accumulate.
 
-**Merge policy:** `mentioned_technologies` accumulates across turns (union, deduped). `agreed_scope` always reflects the latest LLM summary. `project_name` and `assumed_team_size` are set-once — the first extraction wins and subsequent turns don't overwrite them.
-
-**Why heuristic over LLM extractor:**
-
-The most valuable field (`agreed_scope`) is already a structured Pydantic value — no extraction needed at all. For the rest, the patterns cover 90%+ of the tech vocabulary that appears in estimation transcripts. An LLM extractor would add one API round-trip per turn (latency + cost) plus a second prompt to version and maintain — too much complexity for "ambient consistency aid" accuracy requirements.
+**Why LLM over the original heuristic:** the first version used regex keyword lists with set-once locking on `project_name`/`assumed_team_size` — a wrong early extraction could never be corrected, and a mid-conversation tech-stack pivot just accreted both the old and new stack rather than replacing anything. Trusting the LLM to return null when unsure (and overwrite when it has grounds to) lets metadata track the project's *current* state instead of only ever growing. Trade-off: one extra sequential LLM call per turn — a bounded stress-suite re-run (`evals/stress/results_metadata_llm.csv` vs. the original `results.csv`) measured **+14.9% cost** and **~14s of added wall-clock latency per turn**, at unchanged 100% memory-drift recall. On any extraction failure, the previous metadata is kept unchanged and logged (`metadata_extraction_failed`) — losing one turn's refresh doesn't break the session.
 
 The injected block only appears in the system prompt when there is content to show — the first turn of a session sees no metadata block at all.
 
@@ -811,6 +816,80 @@ Full findings with tables and curves are in [`evals/stress/REPORT.md`](evals/str
 - **Memory never drifted** — 100% fact-tracker recall in every successful turn. `anchors_count` was `0` throughout the entire dataset: the heuristic anchor detector never fired on any of the three scenarios' business-requirement language, so `ProjectMetadata` re-injection and the cumulative summarizer carried all the retention.
 - **The real breakage is infrastructure, not memory.** `app/services/attachment_service.py` has no `MAX_ATTACHMENT_CHARS` cap, and the runner resends the attachment on every turn (per the exercise's own design). A 100 KB attachment (≈81k tokens) overflows `gpt-4o-mini`'s 128k context window deterministically at turn 2. A 20 KB attachment doesn't overflow, but the sliding window retains full resent copies across all surviving turns, so cost climbs ~6-9× and latency eventually trips the 30s timeout by turn 16.
 - **A collateral finding**: OpenAI's shared 200k-tokens/minute rate limit, exhausted by the large-attachment sessions, made an unrelated small-attachment scenario fail on its own first turn — a reminder that in a shared-account deployment, one expensive scenario can starve another running seconds later.
+
+---
+
+## Embedding Pipeline (Session 7)
+
+`embedding_pipeline/` is a minimal, functional chunk-and-embed pipeline for historical budget JSON — the first step toward semantic search. It does **not** persist anything: vectors are generated in memory and returned over HTTP. Persistence (PostgreSQL + pgvector) is Session 8. The main estimation flow (`/api/v1/estimate`, `/api/v1/sessions/...`) is untouched by this module.
+
+### Data
+
+`data/budgets_sample.json` — 15 historical budgets across finance/ecommerce/healthcare/industrial sectors, already normalized. Same file used by the reference curriculum repo, copied verbatim (shared fixture, not diverging datasets). Each budget has `client_metadata` (name/sector/country), `project_summary`, `main_technology`, `year`, `total_estimated_hours`, and a `components[]` list (`component_id`, `name`, `description`, `tech_stack`, `estimated_hours`, `complexity`, `dependencies`).
+
+### Chunking strategy
+
+`JSONStructuralChunker` — one `BudgetComponent` = one `Chunk`. No overlap, no fixed-size splitting of long descriptions: the document's own structure is trusted as the chunk boundary. Every chunk's text is the component detail **prefixed with a contextual header** (project summary, client sector, year, main technology) — without it, a component like "Authentication backend" would lose track of which client/sector it belongs to once embedded. Verified against the real dataset: 52 chunks from 15 budgets (52 components, exact 1:1).
+
+### Embedding
+
+`OpenAIEmbedder` wraps `text-embedding-3-small` (1536 dims, no Matryoshka trimming). `embed_many` batches up to 100 chunks per API call rather than one request per chunk. Rate limits get a simple exponential backoff (1s/2s/4s, 3 retries); other errors propagate. Cost is estimated via a module-level pricing constant ($0.02 / 1M input tokens — changes over time, kept clearly labeled in `embedder.py`).
+
+### Endpoint
+
+```
+POST /embeddings/ingest
+```
+
+Request: `{"budgets": [Budget, ...]}`. Response: `{"chunks": [EmbeddedChunk, ...], "stats": {total_budgets, total_chunks, total_tokens, estimated_cost_usd}}`. Mounted directly under `/embeddings` (not `/api/v1`). 422 on malformed input (handled automatically by Pydantic), 500 with a generic message if `OPENAI_API_KEY` isn't configured or the embeddings API fails (detail goes to logs, not the client).
+
+```bash
+curl -X POST http://localhost:8000/embeddings/ingest \
+  -H "Content-Type: application/json" \
+  -d "{\"budgets\": $(python3 -c 'import json; print(json.dumps(json.load(open("data/budgets_sample.json"))))')}"
+```
+
+Real run against the full 15-budget sample: 52 chunks, ~1.9s round trip, **$0.0000825** total cost.
+
+### Comparing texts — `scripts/compare.py`
+
+A small CLI that embeds two texts and prints their cosine similarity — the sanity check that the embeddings actually discriminate between related and unrelated text. Cosine is computed by hand with the stdlib `math` module (no numpy/scikit-learn); it reuses `OpenAIEmbedder.embed_one()`.
+
+```bash
+# outside the container (from the repo root, with .env present)
+uv run python scripts/compare.py \
+  --text-a "OAuth 2.0 authentication backend for fintech" \
+  --text-b "JWT-based authorization service for banking app"
+
+# inside the container
+docker compose exec api python scripts/compare.py \
+  --text-a "OAuth 2.0 authentication backend for fintech" \
+  --text-b "JWT-based authorization service for banking app"
+```
+
+Output:
+
+```
+Text A: OAuth 2.0 authentication backend for fintech
+Text B: JWT-based authorization service for banking app
+Cosine similarity: 0.6329
+```
+
+### Sanity check
+
+Full results and commentary in [`app/embedding_pipeline/SANITY_CHECK.md`](app/embedding_pipeline/SANITY_CHECK.md) — three documented pairs, run against the real API:
+
+| Pair | Cosine | Expectation |
+|---|---|---|
+| A — near (auth/JWT, different wording) | 0.5957 | high (> 0.6) — lands just under despite same meaning |
+| B — unrelated (auth vs. DB migration) | 0.1920 | low (< 0.4) ✓ |
+| C — generic ("Backend services" vs. "API development") | 0.5407 | no fixed expectation — nearly as high as pair A |
+
+Pair C is the interesting one: two short, content-free phrases score almost as high as the genuinely-related pair A. Short/vague text carries little discriminating signal — exactly why the chunker's contextual header exists, so thin budget-component descriptions don't collapse into the same fuzzy region of the embedding space.
+
+### New dependency
+
+`tiktoken>=0.7.0` — token counting in the chunker (`tiktoken.encoding_for_model("text-embedding-3-small")`), so abnormally large chunks are visible via `token_count` before they're sent to the API. `openai` was already present (`>=1.40.0`, satisfies the `>=1.0.0` floor this session needs).
 
 ---
 

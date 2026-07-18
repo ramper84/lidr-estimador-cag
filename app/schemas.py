@@ -10,8 +10,9 @@ class ProjectMetadata(BaseModel):
     consistency without the caller re-stating facts that were already
     established earlier in the conversation.
 
-    Fields accumulate (technologies merge across turns) rather than replace,
-    except for agreed_scope which always reflects the latest LLM summary.
+    Populated by the LLM-based extractor in `services/metadata_extractor.py`,
+    one partial (nulls = "unchanged") extraction per turn, merged onto the
+    running metadata via `merge_with`.
     """
 
     project_name: str | None = None
@@ -25,6 +26,28 @@ class ProjectMetadata(BaseModel):
             or self.assumed_team_size
             or self.mentioned_technologies
             or self.agreed_scope
+        )
+
+    def merge_with(self, update: "ProjectMetadata") -> "ProjectMetadata":
+        """Return a new metadata where non-null fields from `update` win,
+        and `mentioned_technologies` is the case-insensitive union.
+
+        Scalar overwrite + list union: the extractor is allowed to refine or
+        correct the project name, team size, and scope as the conversation
+        clarifies or contradicts them, while technologies only ever accumulate.
+        """
+        merged_tech = list(self.mentioned_technologies)
+        seen = {t.lower() for t in merged_tech}
+        for tech in update.mentioned_technologies:
+            if tech.lower() not in seen:
+                merged_tech.append(tech)
+                seen.add(tech.lower())
+
+        return ProjectMetadata(
+            project_name=update.project_name or self.project_name,
+            assumed_team_size=update.assumed_team_size or self.assumed_team_size,
+            mentioned_technologies=merged_tech,
+            agreed_scope=update.agreed_scope or self.agreed_scope,
         )
 
 

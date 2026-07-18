@@ -47,14 +47,27 @@ estimador-cag/
 │   │   ├── pii.py
 │   │   ├── moderation.py
 │   │   └── output.py
+│   ├── embedding_pipeline/   (Session 7 — chunk + embed historical budgets, no persistence yet)
+│   │   ├── __init__.py
+│   │   ├── schemas.py        (Budget, BudgetComponent, ClientMetadata, Chunk, EmbeddedChunk, IngestRequest/Response)
+│   │   ├── chunker.py        (JSONStructuralChunker — one component = one chunk)
+│   │   ├── embedder.py       (OpenAIEmbedder — batched text-embedding-3-small)
+│   │   ├── router.py         (POST /embeddings/ingest)
+│   │   └── SANITY_CHECK.md
 │   └── prompts/
 │       ├── __init__.py
 │       ├── loader.py
 │       ├── estimation/
 │       │   ├── v1/  (system.j2, user.j2, examples.j2)
 │       │   └── v2/  (system.j2, user.j2, examples.j2)
-│       └── conversation_summary/
+│       ├── conversation_summary/
+│       │   └── v1/  (system.j2, user.j2)
+│       └── metadata_extraction/
 │           └── v1/  (system.j2, user.j2)
+├── scripts/
+│   └── compare.py        (CLI — cosine similarity between two texts, Session 7)
+├── data/
+│   └── budgets_sample.json   (15 historical budgets — embedding_pipeline fixture)
 ├── evals/
 │   ├── __init__.py
 │   ├── dataset.py        (GoldenCase, load_dataset)
@@ -87,7 +100,7 @@ estimador-cag/
 └── README.md
 ```
 
-**Note on structure:** `routers/` manages HTTP endpoints; `routers/_common.py` holds shared parsing helpers used by both routers. `services/` contains business logic; `services/compression/` owns the 3-bucket history compression pipeline. `guardrails/` enforces input validation and output quality checks. `evals/` contains the golden eval suite (no LLM needed to score); `evals/stress/` (Session 6) contains a separate multi-turn/large-attachment stress suite that requires real LLM calls to produce data.
+**Note on structure:** `routers/` manages HTTP endpoints; `routers/_common.py` holds shared parsing helpers used by both routers. `services/` contains business logic; `services/compression/` owns the 3-bucket history compression pipeline. `guardrails/` enforces input validation and output quality checks. `embedding_pipeline/` (Session 7) is a separate, self-contained chunk-and-embed module — no persistence, no retrieval, returns vectors over HTTP only; the main estimation flow doesn't touch it. `evals/` contains the golden eval suite (no LLM needed to score); `evals/stress/` (Session 6) contains a separate multi-turn/large-attachment stress suite that requires real LLM calls to produce data.
 
 ---
 
@@ -108,6 +121,7 @@ estimador-cag/
 - `httpx` — Streamlit's HTTP client to the FastAPI service
 - `pytest` (dev) — template tests in `tests/prompts/`, guardrail tests, schema tests
 - `reportlab` (dev) — synthetic PDF fixtures for `evals/stress/`
+- `tiktoken` — token counting in `embedding_pipeline/chunker.py` (Session 7)
 
 ---
 
@@ -213,6 +227,26 @@ Stress-testing suite for the conversational CAG — measures where it breaks und
 - **`evals/stress/metrics.py`** — `LatencyBudgetMetric`, `CostBudgetMetric`, `MemoryDriftMetric` (case-insensitive substring match against the session snapshot, no embeddings/LLM-judge); reuses `evals.metrics.MetricResult`; unit tests in `tests/test_stress_metrics.py`
 - **`evals/stress/run.py`** — CLI runner (`--scenarios`, `--attachment-sizes`, `--repeats`, `--http`/in-process), mirrors `evals/run.py`'s dual-transport pattern; writes one CSV row per turn
 - **Real run findings** (`evals/stress/REPORT.md`, `evals/stress/results.csv` — 121 rows, $0.63 spent on `gpt-4o-mini`): memory never drifted (100% fact-tracker recall in every successful turn; `anchors_count` was `0` throughout, meaning `ProjectMetadata` re-injection and the cumulative summarizer carried all the retention, not the heuristic anchor detector). The real breakage is infrastructure: **`app/services/attachment_service.py` has no `MAX_ATTACHMENT_CHARS` cap**, and the runner resends attachments every turn (per the exercise's own guided design), so a 100 KB attachment overflows gpt-4o-mini's 128k context window deterministically at turn 2, and a 20 KB attachment — which doesn't overflow — still makes cost and latency climb turn-over-turn (~6-9× turn-1 cost by turn 20) because the sliding window retains full resent copies of the attachment for every surviving turn. A collateral finding: OpenAI's shared 200k-tokens/minute rate limit, exhausted by the large-attachment sessions, caused an unrelated small-attachment scenario to fail on its own first turn — required a backfill re-run
+
+**Implemented between sessions (July 8, 2026):**
+
+- **LLM-based metadata extraction** (`app/services/metadata_extractor.py`) — replaced the Session 5 regex heuristic with a second, cheap LLM call (`METADATA_EXTRACTOR_MODEL`, default `gpt-4o-mini`) via `complete_messages()` (the same best-effort primitive the compression summarizer uses), ported from the `ai-engineering` reference repo. New versioned prompt `app/prompts/metadata_extraction/v1/{system,user}.j2` + `render_metadata_extraction_prompt()` in `loader.py`
+- **`ProjectMetadata.merge_with()`** (`app/schemas.py`) — scalar overwrite-if-non-null for `project_name`/`assumed_team_size`/`agreed_scope` (the extractor is re-run every turn and can correct an earlier wrong value), case-insensitive union for `mentioned_technologies`. Replaces the old set-once-forever lock on `project_name`/`assumed_team_size` and the old accrete-both-and-never-drop behavior on a tech-stack pivot
+- **Cost/latency tradeoff measured empirically** — reran the Session 6 stress suite with the change (`evals/stress/results_metadata_llm.csv`, matching scope against the original `results.csv` baseline): **+14.9% total cost** and **~14s of added sequential wall-clock latency per turn** (the metadata call runs after the main estimation call, not in parallel), at unchanged **100% memory-drift recall**. The pre-existing 8s latency-budget failures from Session 6 (attachment resend / sliding-window growth) were already present in both runs — this change didn't cause or fix that
+- **Test fixtures fixed** (`tests/sessions/test_sessions_integration.py`) — the `mock_llm`/`capture_llm` fixtures only patched `estimate_with_messages`; the new metadata call was silently hitting the real OpenAI API mid-test-run. Both fixtures now also patch `app.services.metadata_extractor.complete_messages`
+
+### Session 7 — July 18, 2026 ✓
+New `embedding_pipeline/` module — a minimal, functional chunk-and-embed pipeline for historical budget JSON. First step toward semantic search; no persistence yet (that's Session 8, PostgreSQL + pgvector). The main estimation/session flow is untouched.
+
+- **`app/embedding_pipeline/schemas.py`** — `Budget`/`BudgetComponent`/`ClientMetadata` (input, matches `data/budgets_sample.json`), `Chunk`/`EmbeddedChunk` (output), `IngestRequest`/`IngestResponse`/`IngestStats`; `Sector`/`Complexity` as closed `Literal`s, validated against all 15 sample budgets before hardcoding
+- **`chunker.py`** — `JSONStructuralChunker`: one `BudgetComponent` = one `Chunk`, no overlap or fixed-size splitting — trusts the document structure. Every chunk's text is prefixed with a contextual header (project summary, sector, year, main tech) so a component doesn't lose track of which client it belongs to once embedded. Token-counted via `tiktoken.encoding_for_model("text-embedding-3-small")`. Verified: 52 chunks from 15 budgets (52 components, exact 1:1)
+- **`embedder.py`** — `OpenAIEmbedder` wraps `text-embedding-3-small` (1536 dims, no Matryoshka trimming); `embed_many` batches up to 100 chunks per API call; exponential backoff (1s/2s/4s, 3 retries) on `RateLimitError`; `estimated_cost_usd()` helper against a clearly-labeled module pricing constant ($0.02/1M tokens, "changes over time")
+- **`router.py`** — `POST /embeddings/ingest`, mounted directly under `/embeddings` (not `/api/v1`, per the exercise spec). Chunker/embedder are module-level singletons built at import time (same pattern as `llm_service.py`'s `_router`) rather than FastAPI's `Depends()` DI system, which this codebase doesn't otherwise use — a deliberate deviation from the reference repo's `app/dependencies.py` pattern. 500 with a generic message when `OPENAI_API_KEY` isn't configured (this app can run on Anthropic-only for the main flow, but embeddings always need OpenAI) or on any embeddings-API failure; 422 handled automatically by FastAPI/Pydantic
+- **`scripts/compare.py`** — CLI (`--text-a`/`--text-b` → cosine similarity), hand-rolled with stdlib `math`, no numpy/scikit-learn; reuses `OpenAIEmbedder.embed_one()`. Verified both invocation styles: `uv run python scripts/compare.py` outside the container, `docker compose exec api python scripts/compare.py` inside (image rebuilt first — Paso 1's build had only empty stub files)
+- **`app/embedding_pipeline/SANITY_CHECK.md`** — 3 documented pairs against the real API: near-pair 0.5957 (bit-for-bit match against the reference repo's own documented value; lands just under the >0.6 orientative bar despite same meaning — low vocabulary overlap), unrelated-pair 0.1920 (<0.4 as expected), generic-pair 0.5407 (the surprise — nearly as high as the genuinely-related pair, motivating the chunker's contextual-header design)
+- **`data/budgets_sample.json`** — 15 historical budgets (finance/ecommerce/healthcare/industrial), copied verbatim from the `ai-engineering` reference repo per explicit agreement to share the same dataset rather than diverge
+- **New dependency** — `tiktoken>=0.7.0` via `uv add` (keeps `uv.lock` in sync); `openai>=1.40.0` already satisfied the `>=1.0.0` floor. `docker compose build api` rebuilt clean with `--locked`
+- Verified end-to-end against the real OpenAI API throughout: full-dataset ingest in ~1.9s for $0.0000825; all three sanity-check pairs cross-checked against the reference repo's documented values
 
 ---
 
